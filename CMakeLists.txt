@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(rs03_protocol_tool VERSION 1.0.0 LANGUAGES CXX)
+project(rs03_protocol_tool VERSION 1.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,6 +32,10 @@ add_executable(rs03_protocol_tool
   src/CanAdapter.cpp
   src/RS03Protocol.h
   src/RS03Protocol.cpp
+  src/RS03Parameter.h
+  src/RS03Parameter.cpp
+  src/ParameterWindow.h
+  src/ParameterWindow.cpp
   src/CanWorker.h
   src/CanWorker.cpp
 )

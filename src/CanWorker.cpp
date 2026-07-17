@@ -1,5 +1,6 @@
 #include "CanWorker.h"
 
+#include <QByteArray>
 #include <QElapsedTimer>
 #include <QRegularExpression>
 #include <QStringList>
@@ -7,6 +8,7 @@
 #include <QThread>
 
 #include <algorithm>
+#include <cstring>
 
 CanWorker::CanWorker(QObject* parent)
     : QObject(parent)
@@ -84,7 +86,7 @@ void CanWorker::enumerateDevices()
         lines << QStringLiteral("DeviceInd=%1  Serial=%2  HW=%3  CAN数=%4")
                      .arg(device.runtimeIndex)
                      .arg(device.serialNumber)
-                     .arg(device.hardwareType.isEmpty() ? QStringLiteral("未知") : device.hardwareType)
+                     .arg(device.hardwareType.isEmpty() ? QStringLiteral("-") : device.hardwareType)
                      .arg(device.channelCount);
     }
 
@@ -187,6 +189,85 @@ bool CanWorker::waitForFrame(
     return false;
 }
 
+bool CanWorker::waitForFrameVerbose(
+    const int logicalChannel,
+    const int timeoutMs,
+    const std::function<bool(const VCI_CAN_OBJ&)>& matcher,
+    VCI_CAN_OBJ* matchedFrame,
+    const QString& context,
+    int* observedFrameCount)
+{
+    QElapsedTimer timer;
+    timer.start();
+
+    int observed = 0;
+    int logged = 0;
+    const int maxLogs = config_.parameterTransaction.maxUnmatchedFrameLogs;
+
+    while (timer.elapsed() < timeoutMs)
+    {
+        QString receiveError;
+        const QVector<VCI_CAN_OBJ> frames = adapter_.receive(logicalChannel, 256, &receiveError);
+        if (!receiveError.isEmpty())
+        {
+            emit logMessage(QStringLiteral("%1：%2").arg(context, receiveError));
+        }
+
+        for (const VCI_CAN_OBJ& frame : frames)
+        {
+            ++observed;
+            if (matcher(frame))
+            {
+                if (matchedFrame != nullptr)
+                {
+                    *matchedFrame = frame;
+                }
+                if (observedFrameCount != nullptr)
+                {
+                    *observedFrameCount = observed;
+                }
+                emit logMessage(QStringLiteral("%1 收到匹配帧  %2  %3")
+                                    .arg(context)
+                                    .arg(config_.logicalChannelName(logicalChannel))
+                                    .arg(RS03Protocol::frameToString(frame)));
+                return true;
+            }
+
+            if (logged < maxLogs)
+            {
+                emit logMessage(QStringLiteral("%1 收到未匹配帧  %2  %3")
+                                    .arg(context)
+                                    .arg(config_.logicalChannelName(logicalChannel))
+                                    .arg(RS03Protocol::frameToString(frame)));
+                ++logged;
+            }
+        }
+
+        QThread::msleep(1);
+    }
+
+    if (observedFrameCount != nullptr)
+    {
+        *observedFrameCount = observed;
+    }
+
+    if (observed > logged)
+    {
+        emit logMessage(QStringLiteral("%1 超时。等待期间共收到 %2 帧，其中 %3 帧未逐条记录。")
+                            .arg(context)
+                            .arg(observed)
+                            .arg(observed - logged));
+    }
+    else
+    {
+        emit logMessage(QStringLiteral("%1 超时。等待期间共收到 %2 帧。")
+                            .arg(context)
+                            .arg(observed));
+    }
+    return false;
+}
+
+
 MotorProtocolStatus CanWorker::probeMotor(
     const int motorId,
     const bool allowMitStopFallback)
@@ -194,6 +275,7 @@ MotorProtocolStatus CanWorker::probeMotor(
     MotorProtocolStatus status;
     status.motorId = motorId;
     status.logicalChannel = config_.logicalChannelForMotor(motorId);
+    status.storedProtocol = -1;
 
     if (status.logicalChannel < 0)
     {
@@ -201,62 +283,14 @@ MotorProtocolStatus CanWorker::probeMotor(
         return status;
     }
 
-    // 丢弃该通道中先前操作遗留的旧帧，避免离线电机被历史反馈误判为在线。
     adapter_.drain(status.logicalChannel, 512);
 
     const int timeout = config_.scan.replyTimeoutMs;
     const int retries = config_.scan.retries;
     const int gap = config_.scan.interCommandGapMs;
 
-    for (int attempt = 1; attempt <= retries; ++attempt)
-    {
-        const VCI_CAN_OBJ query = RS03Protocol::makePrivateReadProtocolFrame(motorId, config_.hostId);
-        if (!transmitWithLog(
-                status.logicalChannel,
-                query,
-                QStringLiteral("读取电机 %1 私有协议 protocol_1，尝试 %2/%3")
-                    .arg(motorId)
-                    .arg(attempt)
-                    .arg(retries)))
-        {
-            continue;
-        }
-
-        int storedProtocol = -1;
-        VCI_CAN_OBJ reply{};
-        const bool found = waitForFrame(
-            status.logicalChannel,
-            timeout,
-            [motorId, this, &storedProtocol](const VCI_CAN_OBJ& frame)
-            {
-                return RS03Protocol::decodePrivateReadProtocolReply(
-                    frame,
-                    motorId,
-                    config_.hostId,
-                    &storedProtocol);
-            },
-            &reply);
-
-        if (found)
-        {
-            status.online = true;
-            status.activeProtocol = RS03ProtocolType::Private;
-            status.storedProtocol = storedProtocol;
-            status.detectionMethod = QStringLiteral("私有协议参数读取");
-            status.resultText = QStringLiteral("在线");
-            if (storedProtocol != static_cast<int>(RS03ProtocolType::Private))
-            {
-                status.pendingText = QStringLiteral("当前私有，重启后为 %1")
-                                         .arg(RS03Protocol::protocolNameFromStoredValue(storedProtocol));
-            }
-            return status;
-        }
-
-        QThread::msleep(static_cast<unsigned long>(gap));
-    }
-
-    // 旧版私有协议固件可能不支持通过类型 17 读取 0x2025。
-    // 使用停止帧的类型 2 回包确认当前活动协议，且不会使能或驱动电机。
+    // 活动协议只通过各协议的停止帧及其标准反馈进行判断。
+    // 不再错误地使用0x2025作为公开单参数索引。
     for (int attempt = 1; attempt <= retries; ++attempt)
     {
         const VCI_CAN_OBJ stop = RS03Protocol::makePrivateStopFrame(motorId, config_.hostId);
@@ -277,10 +311,7 @@ MotorProtocolStatus CanWorker::probeMotor(
             timeout,
             [motorId, this](const VCI_CAN_OBJ& frame)
             {
-                return RS03Protocol::isPrivateFeedbackReply(
-                    frame,
-                    motorId,
-                    config_.hostId);
+                return RS03Protocol::isPrivateFeedbackReply(frame, motorId, config_.hostId);
             },
             &reply);
 
@@ -288,55 +319,8 @@ MotorProtocolStatus CanWorker::probeMotor(
         {
             status.online = true;
             status.activeProtocol = RS03ProtocolType::Private;
-            status.storedProtocol = -1;
-            status.detectionMethod = QStringLiteral("私有协议停止帧回包，旧固件兼容探测");
-            status.resultText = QStringLiteral("在线，无法读取 protocol_1");
-            return status;
-        }
-
-        QThread::msleep(static_cast<unsigned long>(gap));
-    }
-
-    for (int attempt = 1; attempt <= retries; ++attempt)
-    {
-        const VCI_CAN_OBJ query = RS03Protocol::makeMitReadProtocolFrame(motorId);
-        if (!transmitWithLog(
-                status.logicalChannel,
-                query,
-                QStringLiteral("读取电机 %1 MIT protocol_1，尝试 %2/%3")
-                    .arg(motorId)
-                    .arg(attempt)
-                    .arg(retries)))
-        {
-            continue;
-        }
-
-        int storedProtocol = -1;
-        VCI_CAN_OBJ reply{};
-        const bool found = waitForFrame(
-            status.logicalChannel,
-            timeout,
-            [motorId, &storedProtocol](const VCI_CAN_OBJ& frame)
-            {
-                return RS03Protocol::decodeMitReadProtocolReply(
-                    frame,
-                    motorId,
-                    &storedProtocol);
-            },
-            &reply);
-
-        if (found)
-        {
-            status.online = true;
-            status.activeProtocol = RS03ProtocolType::Mit;
-            status.storedProtocol = storedProtocol;
-            status.detectionMethod = QStringLiteral("MIT 参数读取");
+            status.detectionMethod = QStringLiteral("私有协议停止帧回包");
             status.resultText = QStringLiteral("在线");
-            if (storedProtocol != static_cast<int>(RS03ProtocolType::Mit))
-            {
-                status.pendingText = QStringLiteral("当前 MIT，重启后为 %1")
-                                         .arg(RS03Protocol::protocolNameFromStoredValue(storedProtocol));
-            }
             return status;
         }
 
@@ -376,9 +360,8 @@ MotorProtocolStatus CanWorker::probeMotor(
             {
                 status.online = true;
                 status.activeProtocol = RS03ProtocolType::Mit;
-                status.storedProtocol = -1;
-                status.detectionMethod = QStringLiteral("MIT 停止帧回包，旧固件兼容探测");
-                status.resultText = QStringLiteral("在线，无法读取 protocol_1");
+                status.detectionMethod = QStringLiteral("MIT 停止帧回包");
+                status.resultText = QStringLiteral("在线");
                 return status;
             }
 
@@ -388,16 +371,15 @@ MotorProtocolStatus CanWorker::probeMotor(
 
     status.online = false;
     status.activeProtocol = RS03ProtocolType::Unknown;
-    status.storedProtocol = -1;
     status.detectionMethod = QStringLiteral("无响应");
-    status.resultText = QStringLiteral("离线或协议/固件不匹配");
+    status.resultText = QStringLiteral("离线或协议不匹配");
     return status;
 }
 
 void CanWorker::emitMotorStatus(const MotorProtocolStatus& status)
 {
     const QString stored = status.storedProtocol < 0
-        ? QStringLiteral("未知")
+        ? QStringLiteral("-")
         : RS03Protocol::protocolNameFromStoredValue(status.storedProtocol);
 
     emit motorUpdated(
@@ -425,7 +407,7 @@ void CanWorker::scanAll()
     }
 
     setBusy(true);
-    emit logMessage(QStringLiteral("开始扫描 18 个 RS03。分别尝试私有协议和 MIT 的参数读取，并使用各自的停止帧回包兼容旧固件。"));
+    emit logMessage(QStringLiteral("开始扫描 18 个 RS03。使用私有协议停止帧和 MIT 停止帧的应答判断当前活动协议。"));
 
     for (int id = 1; id <= 18; ++id)
     {
@@ -632,22 +614,10 @@ void CanWorker::convertSelected(
         {
             status.resultText = QStringLiteral("已是目标活动协议，无需切换");
             status.pendingText.clear();
-            status.storedProtocol = static_cast<int>(target);
             ++skippedCount;
             motorStatus_.insert(id, status);
             emitMotorStatus(status);
             emit progressChanged(index + 1, ids.size(), QStringLiteral("电机 %1 已是目标协议").arg(id));
-            continue;
-        }
-
-        if (status.storedProtocol == static_cast<int>(target))
-        {
-            status.resultText = QStringLiteral("目标协议已写入，等待断电重启");
-            status.pendingText = QStringLiteral("重启后为 %1").arg(RS03Protocol::protocolName(target));
-            ++skippedCount;
-            motorStatus_.insert(id, status);
-            emitMotorStatus(status);
-            emit progressChanged(index + 1, ids.size(), QStringLiteral("电机 %1 等待重启").arg(id));
             continue;
         }
 
@@ -678,5 +648,990 @@ void CanWorker::convertSelected(
                                 .arg(failedCount);
     emit logMessage(summary);
     emit operationFinished(summary);
+    setBusy(false);
+}
+
+QList<uint16_t> CanWorker::parseParameterIndexes(const QString& text) const
+{
+    QList<uint16_t> indexes;
+    QSet<uint16_t> unique;
+    const QStringList tokens = text.split(
+        QRegularExpression(QStringLiteral("[,;\\s]+")),
+        Qt::SkipEmptyParts);
+
+    for (const QString& token : tokens)
+    {
+        bool ok = false;
+        const uint value = token.trimmed().toUInt(&ok, 0);
+        if (ok && value <= 0xFFFFu && !unique.contains(static_cast<uint16_t>(value)))
+        {
+            const uint16_t index = static_cast<uint16_t>(value);
+            unique.insert(index);
+            indexes.push_back(index);
+        }
+    }
+    return indexes;
+}
+
+bool CanWorker::prepareParameterSession(
+    const int motorId,
+    MotorProtocolStatus* status,
+    QString* error)
+{
+    if (status == nullptr)
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("内部错误：状态输出为空。");
+        }
+        return false;
+    }
+
+    if (!adapter_.isOpen())
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("请先打开 CAN。");
+        }
+        return false;
+    }
+
+    const int logicalChannel = config_.logicalChannelForMotor(motorId);
+    if (logicalChannel < 0)
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("配置中找不到电机 %1 对应的逻辑 CAN 通道。").arg(motorId);
+        }
+        return false;
+    }
+
+    // 参数窗口同时支持私有协议和 MIT 协议。每次操作前重新探测当前实际生效协议。
+    MotorProtocolStatus detected = probeMotor(motorId, true);
+    if (!detected.online ||
+        (detected.activeProtocol != RS03ProtocolType::Private &&
+         detected.activeProtocol != RS03ProtocolType::Mit))
+    {
+        detected.online = false;
+        detected.resultText = QStringLiteral("参数事务协议探测失败");
+        motorStatus_.insert(motorId, detected);
+        emitMotorStatus(detected);
+
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("电机 %1 未能识别为私有协议或 MIT 协议，参数事务已终止。")
+                         .arg(motorId);
+        }
+        return false;
+    }
+
+    QString stopError;
+    if (!stopMotorForParameterAccess(detected, &stopError))
+    {
+        detected.online = false;
+        detected.resultText = QStringLiteral("参数事务停止确认失败");
+        motorStatus_.insert(motorId, detected);
+        emitMotorStatus(detected);
+
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("电机 %1 当前协议为 %2，但未通过停止帧确认：%3")
+                         .arg(motorId)
+                         .arg(RS03Protocol::protocolName(detected.activeProtocol))
+                         .arg(stopError);
+        }
+        return false;
+    }
+
+    detected.online = true;
+    detected.detectionMethod = QStringLiteral("参数事务协议探测并停止确认");
+    detected.resultText = QStringLiteral("在线，%1 参数事务已就绪")
+                              .arg(RS03Protocol::protocolName(detected.activeProtocol));
+    motorStatus_.insert(motorId, detected);
+    emitMotorStatus(detected);
+    *status = detected;
+    return true;
+}
+
+bool CanWorker::stopMotorForParameterAccess(
+    const MotorProtocolStatus& status,
+    QString* error)
+{
+    if (status.activeProtocol != RS03ProtocolType::Private &&
+        status.activeProtocol != RS03ProtocolType::Mit)
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("只支持私有协议和 MIT 协议参数访问。");
+        }
+        return false;
+    }
+
+    const int logical = status.logicalChannel;
+    const int id = status.motorId;
+    const bool privateProtocol = status.activeProtocol == RS03ProtocolType::Private;
+    const QString protocolName = RS03Protocol::protocolName(status.activeProtocol);
+    const VCI_CAN_OBJ stop = privateProtocol
+        ? RS03Protocol::makePrivateStopFrame(id, config_.hostId)
+        : RS03Protocol::makeMitStopFrame(id);
+
+    std::function<bool(const VCI_CAN_OBJ&)> matcher;
+    if (privateProtocol)
+    {
+        matcher = [id, this](const VCI_CAN_OBJ& frame)
+        {
+            return RS03Protocol::isPrivateFeedbackReply(frame, id, config_.hostId);
+        };
+    }
+    else
+    {
+        matcher = [id, this](const VCI_CAN_OBJ& frame)
+        {
+            return RS03Protocol::isMitStatusOrFeedbackReply(frame, id, config_.hostId);
+        };
+    }
+
+    adapter_.drain(logical, 512);
+
+    for (int attempt = 1; attempt <= config_.parameterTransaction.retries; ++attempt)
+    {
+        const QString context = QStringLiteral("%1 参数事务停止电机 %2，尝试 %3/%4")
+                                    .arg(protocolName)
+                                    .arg(id)
+                                    .arg(attempt)
+                                    .arg(config_.parameterTransaction.retries);
+        if (!transmitWithLog(logical, stop, context))
+        {
+            if (attempt < config_.parameterTransaction.retries)
+            {
+                QThread::msleep(static_cast<unsigned long>(config_.parameterTransaction.retryGapMs));
+            }
+            continue;
+        }
+
+        VCI_CAN_OBJ reply{};
+        int observed = 0;
+        if (waitForFrameVerbose(
+                logical,
+                config_.parameterTransaction.stopReplyTimeoutMs,
+                matcher,
+                &reply,
+                context,
+                &observed))
+        {
+            if (config_.parameterTransaction.settleAfterStopMs > 0)
+            {
+                QThread::msleep(static_cast<unsigned long>(config_.parameterTransaction.settleAfterStopMs));
+            }
+
+            adapter_.drain(logical, 512);
+            emit logMessage(QStringLiteral("电机 %1 %2停止已确认，稳定等待 %3 ms，参数事务可以开始。")
+                                .arg(id)
+                                .arg(protocolName)
+                                .arg(config_.parameterTransaction.settleAfterStopMs));
+            return true;
+        }
+
+        if (attempt < config_.parameterTransaction.retries)
+        {
+            QThread::msleep(static_cast<unsigned long>(config_.parameterTransaction.retryGapMs));
+        }
+    }
+
+    if (error != nullptr)
+    {
+        if (privateProtocol)
+        {
+            *error = QStringLiteral("在 %1 次尝试内未收到私有协议通信类型2停止应答。")
+                         .arg(config_.parameterTransaction.retries);
+        }
+        else
+        {
+            *error = QStringLiteral("在 %1 次尝试内未收到 MIT 停止状态应答。应答应为标准帧 ID=0x%2，Byte0=0x%3。")
+                         .arg(config_.parameterTransaction.retries)
+                         .arg(config_.hostId, 3, 16, QLatin1Char('0'))
+                         .arg(id, 2, 16, QLatin1Char('0'))
+                         .toUpper();
+        }
+    }
+    return false;
+}
+
+bool CanWorker::readSingleParameter(
+    const MotorProtocolStatus& status,
+    const RS03ParameterDefinition& definition,
+    QString* value,
+    QString* rawHex,
+    QByteArray* rawPayload,
+    QString* error)
+{
+    if (status.activeProtocol != RS03ProtocolType::Private &&
+        status.activeProtocol != RS03ProtocolType::Mit)
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("参数读取只支持私有协议和 MIT 协议。");
+        }
+        return false;
+    }
+
+    const int logical = status.logicalChannel;
+    const int id = status.motorId;
+    const bool privateProtocol = status.activeProtocol == RS03ProtocolType::Private;
+    const QString protocolName = RS03Protocol::protocolName(status.activeProtocol);
+    const VCI_CAN_OBJ query = privateProtocol
+        ? RS03Protocol::makePrivateReadParameterFrame(id, config_.hostId, definition.index)
+        : RS03Protocol::makeMitReadParameterFrame(id, definition.index);
+
+    adapter_.drain(logical, 512);
+
+    BYTE payload[4]{};
+    int privateResponseStatus = -1;
+    std::function<bool(const VCI_CAN_OBJ&)> matcher;
+    if (privateProtocol)
+    {
+        matcher = [&status, &definition, &payload, &privateResponseStatus, this](const VCI_CAN_OBJ& frame)
+        {
+            return RS03Protocol::decodePrivateReadParameterReply(
+                frame,
+                status.motorId,
+                config_.hostId,
+                definition.index,
+                payload,
+                &privateResponseStatus);
+        };
+    }
+    else
+    {
+        matcher = [&status, &definition, &payload, this](const VCI_CAN_OBJ& frame)
+        {
+            return RS03Protocol::decodeMitReadParameterReply(
+                frame,
+                status.motorId,
+                config_.hostId,
+                definition.index,
+                payload);
+        };
+    }
+
+    auto finishDecoded = [&]() -> bool
+    {
+        if (privateProtocol && privateResponseStatus != 0)
+        {
+            if (error != nullptr)
+            {
+                *error = QStringLiteral("私有协议通信类型17返回读取失败状态 0x%1。")
+                             .arg(privateResponseStatus, 2, 16, QLatin1Char('0'))
+                             .toUpper();
+            }
+            return false;
+        }
+        if (value != nullptr)
+        {
+            *value = RS03Parameter::decodeValue(definition, payload, 4);
+        }
+        if (rawHex != nullptr)
+        {
+            *rawHex = RS03Parameter::payloadHex(payload, 4);
+        }
+        if (rawPayload != nullptr)
+        {
+            *rawPayload = QByteArray(reinterpret_cast<const char*>(payload), 4);
+        }
+        return true;
+    };
+
+    for (int attempt = 1; attempt <= config_.parameterTransaction.retries; ++attempt)
+    {
+        const QString context = QStringLiteral("读取电机 %1 %2参数 %3 %4，尝试 %5/%6")
+                                    .arg(id)
+                                    .arg(protocolName)
+                                    .arg(RS03Parameter::indexText(definition.index))
+                                    .arg(definition.name)
+                                    .arg(attempt)
+                                    .arg(config_.parameterTransaction.retries);
+
+        if (!transmitWithLog(logical, query, context))
+        {
+            if (attempt < config_.parameterTransaction.retries)
+            {
+                QThread::msleep(static_cast<unsigned long>(config_.parameterTransaction.retryGapMs));
+            }
+            continue;
+        }
+
+        VCI_CAN_OBJ reply{};
+        int observed = 0;
+        if (waitForFrameVerbose(
+                logical,
+                config_.parameterTransaction.parameterReplyTimeoutMs,
+                matcher,
+                &reply,
+                context,
+                &observed))
+        {
+            emit logMessage(QStringLiteral("电机 %1 %2参数 %3 读取应答已确认，ID=0x%4。")
+                                .arg(id)
+                                .arg(protocolName)
+                                .arg(RS03Parameter::indexText(definition.index))
+                                .arg(reply.ID, reply.ExternFlag ? 8 : 3, 16, QLatin1Char('0'))
+                                .toUpper());
+            return finishDecoded();
+        }
+
+        if (attempt < config_.parameterTransaction.retries)
+        {
+            QThread::msleep(static_cast<unsigned long>(config_.parameterTransaction.retryGapMs));
+        }
+    }
+
+    VCI_CAN_OBJ lateReply{};
+    int lateObserved = 0;
+    const int graceTimeout = std::max(50, config_.parameterTransaction.parameterReplyTimeoutMs / 2);
+    const QString graceContext = QStringLiteral("读取电机 %1 %2参数 %3 的迟到应答宽限")
+                                     .arg(id)
+                                     .arg(protocolName)
+                                     .arg(RS03Parameter::indexText(definition.index));
+    if (waitForFrameVerbose(
+            logical,
+            graceTimeout,
+            matcher,
+            &lateReply,
+            graceContext,
+            &lateObserved))
+    {
+        emit logMessage(QStringLiteral("电机 %1 %2参数 %3 收到迟到应答。")
+                            .arg(id)
+                            .arg(protocolName)
+                            .arg(RS03Parameter::indexText(definition.index)));
+        return finishDecoded();
+    }
+
+    if (error != nullptr)
+    {
+        if (privateProtocol)
+        {
+            *error = QStringLiteral(
+                         "未收到私有协议通信类型17应答。请求扩展帧 ID=0x%1，索引字节=%2 %3。")
+                         .arg(query.ID, 8, 16, QLatin1Char('0'))
+                         .arg(definition.index & 0xFFu, 2, 16, QLatin1Char('0'))
+                         .arg((definition.index >> 8) & 0xFFu, 2, 16, QLatin1Char('0'))
+                         .toUpper();
+        }
+        else
+        {
+            *error = QStringLiteral(
+                         "未收到 MIT 指令14应答。请求标准帧 ID=0x%1，索引字节=%2 %3。程序接受主机 ID=0x%4 的实机应答，也兼容模式3应答。")
+                         .arg(query.ID, 3, 16, QLatin1Char('0'))
+                         .arg(definition.index & 0xFFu, 2, 16, QLatin1Char('0'))
+                         .arg((definition.index >> 8) & 0xFFu, 2, 16, QLatin1Char('0'))
+                         .arg(config_.hostId, 3, 16, QLatin1Char('0'))
+                         .toUpper();
+        }
+    }
+    return false;
+}
+
+bool CanWorker::writeSingleParameter(
+    const MotorProtocolStatus& status,
+    const RS03ParameterDefinition& definition,
+    const QByteArray& payload,
+    QString* error)
+{
+    if (status.activeProtocol != RS03ProtocolType::Private &&
+        status.activeProtocol != RS03ProtocolType::Mit)
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("参数写入只支持私有协议和 MIT 协议。");
+        }
+        return false;
+    }
+
+    const int logical = status.logicalChannel;
+    const int id = status.motorId;
+    const bool privateProtocol = status.activeProtocol == RS03ProtocolType::Private;
+    const QString protocolName = RS03Protocol::protocolName(status.activeProtocol);
+    const VCI_CAN_OBJ command = privateProtocol
+        ? RS03Protocol::makePrivateWriteParameterFrame(id, config_.hostId, definition.index, payload)
+        : RS03Protocol::makeMitWriteParameterFrame(id, definition.index, payload);
+
+    std::function<bool(const VCI_CAN_OBJ&)> matcher;
+    if (privateProtocol)
+    {
+        // 手册规定私有协议通信类型18应答为通信类型2电机反馈帧。
+        matcher = [id, this](const VCI_CAN_OBJ& frame)
+        {
+            return RS03Protocol::isPrivateFeedbackReply(frame, id, config_.hostId);
+        };
+    }
+    else
+    {
+        matcher = [id, &definition, &payload, this](const VCI_CAN_OBJ& frame)
+        {
+            return RS03Protocol::isMitWriteParameterAck(
+                frame,
+                id,
+                config_.hostId,
+                definition.index,
+                payload);
+        };
+    }
+
+    adapter_.drain(logical, 512);
+
+    for (int attempt = 1; attempt <= config_.parameterTransaction.retries; ++attempt)
+    {
+        const QString context = QStringLiteral("写入电机 %1 %2参数 %3 %4，尝试 %5/%6")
+                                    .arg(id)
+                                    .arg(protocolName)
+                                    .arg(RS03Parameter::indexText(definition.index))
+                                    .arg(definition.name)
+                                    .arg(attempt)
+                                    .arg(config_.parameterTransaction.retries);
+
+        if (!transmitWithLog(logical, command, context))
+        {
+            if (attempt < config_.parameterTransaction.retries)
+            {
+                QThread::msleep(static_cast<unsigned long>(config_.parameterTransaction.retryGapMs));
+            }
+            continue;
+        }
+
+        VCI_CAN_OBJ reply{};
+        int observed = 0;
+        if (waitForFrameVerbose(
+                logical,
+                config_.parameterTransaction.parameterReplyTimeoutMs,
+                matcher,
+                &reply,
+                context,
+                &observed))
+        {
+            emit logMessage(QStringLiteral("电机 %1 %2参数 %3 写入应答已确认，ID=0x%4。")
+                                .arg(id)
+                                .arg(protocolName)
+                                .arg(RS03Parameter::indexText(definition.index))
+                                .arg(reply.ID, reply.ExternFlag ? 8 : 3, 16, QLatin1Char('0'))
+                                .toUpper());
+            return true;
+        }
+
+        if (attempt < config_.parameterTransaction.retries)
+        {
+            QThread::msleep(static_cast<unsigned long>(config_.parameterTransaction.retryGapMs));
+        }
+    }
+
+    VCI_CAN_OBJ lateReply{};
+    int lateObserved = 0;
+    const int graceTimeout = std::max(50, config_.parameterTransaction.parameterReplyTimeoutMs / 2);
+    const QString graceContext = QStringLiteral("写入电机 %1 %2参数 %3 的迟到应答宽限")
+                                     .arg(id)
+                                     .arg(protocolName)
+                                     .arg(RS03Parameter::indexText(definition.index));
+    if (waitForFrameVerbose(
+            logical,
+            graceTimeout,
+            matcher,
+            &lateReply,
+            graceContext,
+            &lateObserved))
+    {
+        emit logMessage(QStringLiteral("电机 %1 %2参数 %3 收到迟到写入应答。")
+                            .arg(id)
+                            .arg(protocolName)
+                            .arg(RS03Parameter::indexText(definition.index)));
+        return true;
+    }
+
+    if (error != nullptr)
+    {
+        if (privateProtocol)
+        {
+            *error = QStringLiteral(
+                         "未收到私有协议通信类型18对应的通信类型2反馈。请求扩展帧 ID=0x%1，索引=%2。")
+                         .arg(command.ID, 8, 16, QLatin1Char('0'))
+                         .arg(RS03Parameter::indexText(definition.index))
+                         .toUpper();
+        }
+        else
+        {
+            *error = QStringLiteral(
+                         "未收到 MIT 指令15应答。请求标准帧 ID=0x%1，索引=%2。程序接受主机 ID=0x%3 的实机回显，也兼容模式4应答。")
+                         .arg(command.ID, 3, 16, QLatin1Char('0'))
+                         .arg(RS03Parameter::indexText(definition.index))
+                         .arg(config_.hostId, 3, 16, QLatin1Char('0'))
+                         .toUpper();
+        }
+    }
+    return false;
+}
+
+bool CanWorker::verifyParameterPayload(
+    const MotorProtocolStatus& status,
+    const RS03ParameterDefinition& definition,
+    const QByteArray& expectedPayload,
+    QString* readValue,
+    QString* error)
+{
+    QString value;
+    QString rawHex;
+    QByteArray actualPayload;
+    QString readError;
+    if (!readSingleParameter(
+            status,
+            definition,
+            &value,
+            &rawHex,
+            &actualPayload,
+            &readError))
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("写入后回读失败：%1").arg(readError);
+        }
+        return false;
+    }
+
+    const int size = RS03Parameter::payloadSize(definition.type);
+    if (size <= 0 || expectedPayload.left(size) != actualPayload.left(size))
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("写入后回读值不一致。期望原始字节 %1，实际 %2。")
+                         .arg(RS03Parameter::payloadHex(
+                                  reinterpret_cast<const BYTE*>(expectedPayload.constData()),
+                                  expectedPayload.size()))
+                         .arg(rawHex);
+        }
+        return false;
+    }
+
+    if (readValue != nullptr)
+    {
+        *readValue = value;
+    }
+    return true;
+}
+
+bool CanWorker::saveParametersInternal(
+    const MotorProtocolStatus& status,
+    QString* uid,
+    QString* error)
+{
+    if (status.activeProtocol != RS03ProtocolType::Private &&
+        status.activeProtocol != RS03ProtocolType::Mit)
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("参数保存只支持私有协议和 MIT 协议。");
+        }
+        return false;
+    }
+
+    const int logical = status.logicalChannel;
+    const int id = status.motorId;
+    const bool privateProtocol = status.activeProtocol == RS03ProtocolType::Private;
+    const QString protocolName = RS03Protocol::protocolName(status.activeProtocol);
+    const VCI_CAN_OBJ command = privateProtocol
+        ? RS03Protocol::makePrivateSaveParametersFrame(id, config_.hostId)
+        : RS03Protocol::makeMitSaveParametersFrame(id);
+
+    std::function<bool(const VCI_CAN_OBJ&)> matcher;
+    if (privateProtocol)
+    {
+        matcher = [id, this](const VCI_CAN_OBJ& frame)
+        {
+            return RS03Protocol::isPrivateFeedbackReply(frame, id, config_.hostId);
+        };
+    }
+    else
+    {
+        matcher = [id, &command](const VCI_CAN_OBJ& frame)
+        {
+            return RS03Protocol::isMitUidAck(frame, id, command);
+        };
+    }
+
+    adapter_.drain(logical, 512);
+
+    for (int attempt = 1; attempt <= config_.parameterTransaction.retries; ++attempt)
+    {
+        const QString context = QStringLiteral("保存电机 %1 %2可存储参数，尝试 %3/%4")
+                                    .arg(id)
+                                    .arg(protocolName)
+                                    .arg(attempt)
+                                    .arg(config_.parameterTransaction.retries);
+        if (!transmitWithLog(logical, command, context))
+        {
+            if (attempt < config_.parameterTransaction.retries)
+            {
+                QThread::msleep(static_cast<unsigned long>(config_.parameterTransaction.retryGapMs));
+            }
+            continue;
+        }
+
+        VCI_CAN_OBJ reply{};
+        int observed = 0;
+        if (waitForFrameVerbose(
+                logical,
+                std::max(300, config_.parameterTransaction.parameterReplyTimeoutMs),
+                matcher,
+                &reply,
+                context,
+                &observed))
+        {
+            if (uid != nullptr)
+            {
+                *uid = privateProtocol ? QString() : RS03Protocol::uidToHex(reply);
+            }
+            return true;
+        }
+
+        if (attempt < config_.parameterTransaction.retries)
+        {
+            QThread::msleep(static_cast<unsigned long>(config_.parameterTransaction.retryGapMs));
+        }
+    }
+
+    if (error != nullptr)
+    {
+        *error = privateProtocol
+            ? QStringLiteral("未收到私有协议通信类型22对应的通信类型2保存应答。")
+            : QStringLiteral("未收到 MIT 指令12保存应答。等待期间的未匹配帧已写入运行日志。");
+    }
+    return false;
+}
+
+void CanWorker::readMotorParameters(
+    const int motorId,
+    const QString& commaSeparatedIndexes)
+{
+    if (busy_)
+    {
+        emit parameterSessionFinished(motorId, QStringLiteral("当前已有CAN操作正在执行。"));
+        return;
+    }
+
+    const QList<uint16_t> indexes = parseParameterIndexes(commaSeparatedIndexes);
+    if (indexes.isEmpty())
+    {
+        emit parameterSessionFinished(motorId, QStringLiteral("没有有效的参数索引。"));
+        return;
+    }
+
+    setBusy(true);
+    MotorProtocolStatus status;
+    QString prepareError;
+    if (!prepareParameterSession(motorId, &status, &prepareError))
+    {
+        emit parameterSessionFinished(motorId, prepareError);
+        emit logMessage(prepareError);
+        setBusy(false);
+        return;
+    }
+
+    const QString protocol = RS03Protocol::protocolName(status.activeProtocol);
+    emit parameterSessionStarted(
+        motorId,
+        protocol,
+        indexes.size(),
+        QStringLiteral("电机已停止，开始使用 %1 读取公开的0x70xx单参数。")
+            .arg(status.activeProtocol == RS03ProtocolType::Private
+                     ? QStringLiteral("私有协议通信类型17")
+                     : QStringLiteral("MIT 指令14")));
+
+    int success = 0;
+    int failed = 0;
+    int consecutiveCommunicationFailures = 0;
+    constexpr int kAbortAfterConsecutiveFailures = 3;
+
+    for (int i = 0; i < indexes.size(); ++i)
+    {
+        const uint16_t index = indexes.at(i);
+        const RS03ParameterDefinition* definition = RS03Parameter::find(index);
+        emit progressChanged(
+            i,
+            indexes.size(),
+            QStringLiteral("读取电机 %1 参数 %2")
+                .arg(motorId)
+                .arg(RS03Parameter::indexText(index)));
+
+        if (definition == nullptr)
+        {
+            const QString message = QStringLiteral("参数索引不在说明书公开的0x7005至0x702E单参数列表中。" );
+            emit parameterReadResult(motorId, index, false, QString(), QString(), message);
+            ++failed;
+            continue;
+        }
+
+        if (!definition->readable())
+        {
+            const QString message = QStringLiteral("该参数在手册中标记为仅写，未发送读取指令。");
+            emit parameterReadResult(motorId, index, false, QString(), QString(), message);
+            ++failed;
+            continue;
+        }
+
+        QString value;
+        QString rawHex;
+        QByteArray payload;
+        QString error;
+        const bool ok = readSingleParameter(
+            status,
+            *definition,
+            &value,
+            &rawHex,
+            &payload,
+            &error);
+
+        if (ok)
+        {
+            const QString message = QStringLiteral("读取成功");
+            emit parameterReadResult(motorId, index, true, value, rawHex, message);
+            ++success;
+            consecutiveCommunicationFailures = 0;
+        }
+        else
+        {
+            emit parameterReadResult(motorId, index, false, QString(), QString(), error);
+            ++failed;
+            ++consecutiveCommunicationFailures;
+        }
+
+        emit progressChanged(
+            i + 1,
+            indexes.size(),
+            QStringLiteral("已处理参数 %1").arg(RS03Parameter::indexText(index)));
+
+        if (consecutiveCommunicationFailures >= kAbortAfterConsecutiveFailures)
+        {
+            const QString abortMessage = QStringLiteral(
+                "连续 %1 个可读参数未收到当前协议的参数读取应答，已停止继续发送，避免重复占用 CAN 总线。请检查运行日志中的未匹配帧。")
+                                             .arg(kAbortAfterConsecutiveFailures);
+            emit logMessage(abortMessage);
+
+            for (int remaining = i + 1; remaining < indexes.size(); ++remaining)
+            {
+                const uint16_t remainingIndex = indexes.at(remaining);
+                emit parameterReadResult(
+                    motorId,
+                    remainingIndex,
+                    false,
+                    QString(),
+                    QString(),
+                    abortMessage);
+                ++failed;
+            }
+            break;
+        }
+    }
+
+    const QString summary = QStringLiteral("电机 %1 参数读取完成。成功 %2，失败 %3。")
+                                .arg(motorId)
+                                .arg(success)
+                                .arg(failed);
+    emit parameterSessionFinished(motorId, summary);
+    emit logMessage(summary);
+    setBusy(false);
+}
+
+void CanWorker::writeMotorParameter(
+    const int motorId,
+    const int parameterIndex,
+    const QString& valueText,
+    const bool saveAfterWrite)
+{
+    if (busy_)
+    {
+        emit parameterWriteResult(
+            motorId,
+            parameterIndex,
+            false,
+            QString(),
+            QStringLiteral("当前已有CAN操作正在执行。"));
+        return;
+    }
+
+    if (parameterIndex < 0 || parameterIndex > 0xFFFF)
+    {
+        emit parameterWriteResult(
+            motorId,
+            parameterIndex,
+            false,
+            QString(),
+            QStringLiteral("参数索引无效。"));
+        return;
+    }
+
+    const RS03ParameterDefinition* definition =
+        RS03Parameter::find(static_cast<uint16_t>(parameterIndex));
+    if (definition == nullptr)
+    {
+        emit parameterWriteResult(
+            motorId,
+            parameterIndex,
+            false,
+            QString(),
+            QStringLiteral("参数不在说明书公开的0x7005至0x702E单参数列表中。"));
+        return;
+    }
+
+    QByteArray payload;
+    QString normalized;
+    QString encodeError;
+    if (!RS03Parameter::encodeValue(
+            *definition,
+            valueText,
+            &payload,
+            &normalized,
+            &encodeError))
+    {
+        emit parameterWriteResult(
+            motorId,
+            parameterIndex,
+            false,
+            QString(),
+            encodeError);
+        return;
+    }
+
+    setBusy(true);
+    MotorProtocolStatus status;
+    QString prepareError;
+    if (!prepareParameterSession(motorId, &status, &prepareError))
+    {
+        emit parameterWriteResult(
+            motorId,
+            parameterIndex,
+            false,
+            QString(),
+            prepareError);
+        emit parameterSessionFinished(motorId, prepareError);
+        setBusy(false);
+        return;
+    }
+
+    emit parameterSessionStarted(
+        motorId,
+        RS03Protocol::protocolName(status.activeProtocol),
+        1,
+        QStringLiteral("电机已停止，准备写入参数 %1 %2。")
+            .arg(RS03Parameter::indexText(definition->index))
+            .arg(definition->name));
+
+    QString writeError;
+    if (!writeSingleParameter(status, *definition, payload, &writeError))
+    {
+        emit parameterWriteResult(motorId, parameterIndex, false, QString(), writeError);
+        emit parameterSessionFinished(motorId, writeError);
+        emit logMessage(QStringLiteral("电机 %1 参数写入失败：%2").arg(motorId).arg(writeError));
+        setBusy(false);
+        return;
+    }
+
+    QString verifiedValue = normalized;
+    QString verifyError;
+    bool verified = true;
+    if (definition->readable())
+    {
+        QThread::msleep(static_cast<unsigned long>(std::max(20, config_.parameterTransaction.retryGapMs)));
+        verified = verifyParameterPayload(
+            status,
+            *definition,
+            payload,
+            &verifiedValue,
+            &verifyError);
+    }
+
+    if (!verified)
+    {
+        const QString message = QStringLiteral("写入帧已应答，但验证失败。%1").arg(verifyError);
+        emit parameterWriteResult(motorId, parameterIndex, false, verifiedValue, message);
+        emit parameterSessionFinished(motorId, message);
+        emit logMessage(QStringLiteral("电机 %1 参数 %2：%3")
+                            .arg(motorId)
+                            .arg(RS03Parameter::indexText(definition->index))
+                            .arg(message));
+        setBusy(false);
+        return;
+    }
+
+    QString saveMessage;
+    if (saveAfterWrite)
+    {
+        QString uid;
+        QString saveError;
+        if (!saveParametersInternal(status, &uid, &saveError))
+        {
+            const QString message = definition->readable()
+                ? QStringLiteral("参数已写入并回读验证，但保存失败：%1").arg(saveError)
+                : QStringLiteral("参数写入已应答，但保存失败：%1").arg(saveError);
+            emit parameterWriteResult(motorId, parameterIndex, false, verifiedValue, message);
+            emit parameterSessionFinished(motorId, message);
+            emit logMessage(QStringLiteral("电机 %1：%2").arg(motorId).arg(message));
+            setBusy(false);
+            return;
+        }
+        saveMessage = QStringLiteral("，并已收到保存命令应答");
+    }
+
+    QString message;
+    if (definition->readable())
+    {
+        message = QStringLiteral("写入并回读验证成功%1。")
+                      .arg(saveMessage);
+    }
+    else
+    {
+        message = QStringLiteral("写入命令已收到应答%1。该参数在手册中标记为仅写，无法通过单参数读取回读验证。")
+                      .arg(saveMessage);
+    }
+
+    emit parameterWriteResult(motorId, parameterIndex, true, verifiedValue, message);
+    emit parameterSessionFinished(motorId, message);
+    emit logMessage(QStringLiteral("电机 %1 参数 %2 %3：%4")
+                        .arg(motorId)
+                        .arg(RS03Parameter::indexText(definition->index))
+                        .arg(definition->name)
+                        .arg(message));
+    setBusy(false);
+}
+
+void CanWorker::saveMotorParameters(const int motorId)
+{
+    if (busy_)
+    {
+        emit parameterSessionFinished(motorId, QStringLiteral("当前已有CAN操作正在执行。"));
+        return;
+    }
+
+    setBusy(true);
+    MotorProtocolStatus status;
+    QString prepareError;
+    if (!prepareParameterSession(motorId, &status, &prepareError))
+    {
+        emit parameterSessionFinished(motorId, prepareError);
+        setBusy(false);
+        return;
+    }
+
+    emit parameterSessionStarted(
+        motorId,
+        RS03Protocol::protocolName(status.activeProtocol),
+        1,
+        QStringLiteral("电机已停止，准备保存当前可存储参数。"));
+
+    QString uid;
+    QString error;
+    const bool ok = saveParametersInternal(status, &uid, &error);
+    const QString message = ok
+        ? QStringLiteral("保存命令已收到应答。参数是否真正掉电保持，需要重新上电后回读验证。")
+        : QStringLiteral("保存失败：%1").arg(error);
+
+    emit parameterSessionFinished(motorId, message);
+    emit logMessage(QStringLiteral("电机 %1：%2").arg(motorId).arg(message));
     setBusy(false);
 }

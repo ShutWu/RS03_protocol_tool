@@ -1,9 +1,12 @@
 #pragma once
 
+#include <QHash>
 #include <QMainWindow>
+#include <QPointer>
 #include <QThread>
 
 class CanWorker;
+class ParameterWindow;
 class QCheckBox;
 class QLabel;
 class QLineEdit;
@@ -28,6 +31,7 @@ private slots:
     void convertToMit();
     void convertToPrivate();
     void exportCsv();
+    void openParameterWindow(int motorId);
 
     void onConfigLoaded(bool ok, const QString& message);
     void onConnectionChanged(bool open, const QString& message);
@@ -54,6 +58,7 @@ private:
     void startConversion(int targetProtocol, const QString& targetName);
     int rowForMotorId(int motorId) const;
     void updateControls();
+    void updateParameterWindows();
     static QString csvEscape(const QString& text);
 
     QString initialConfigPath_;
@@ -64,6 +69,7 @@ private:
 
     QThread workerThread_;
     CanWorker* worker_ = nullptr;
+    QHash<int, QPointer<ParameterWindow>> parameterWindows_;
 
     QLineEdit* configPathEdit_ = nullptr;
     QPushButton* browseButton_ = nullptr;

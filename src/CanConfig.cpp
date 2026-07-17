@@ -121,6 +121,37 @@ bool CanConfig::isValid(QString* error) const
         return false;
     }
 
+    if (parameterTransaction.stopReplyTimeoutMs < 20 || parameterTransaction.stopReplyTimeoutMs > 2000)
+    {
+        SetError(error, QStringLiteral("parameter_transaction.stop_reply_timeout_ms 应在 20 到 2000 ms 之间。"));
+        return false;
+    }
+    if (parameterTransaction.settleAfterStopMs < 0 || parameterTransaction.settleAfterStopMs > 1000)
+    {
+        SetError(error, QStringLiteral("parameter_transaction.settle_after_stop_ms 应在 0 到 1000 ms 之间。"));
+        return false;
+    }
+    if (parameterTransaction.parameterReplyTimeoutMs < 20 || parameterTransaction.parameterReplyTimeoutMs > 5000)
+    {
+        SetError(error, QStringLiteral("parameter_transaction.parameter_reply_timeout_ms 应在 20 到 5000 ms 之间。"));
+        return false;
+    }
+    if (parameterTransaction.retryGapMs < 0 || parameterTransaction.retryGapMs > 1000)
+    {
+        SetError(error, QStringLiteral("parameter_transaction.retry_gap_ms 应在 0 到 1000 ms 之间。"));
+        return false;
+    }
+    if (parameterTransaction.retries < 1 || parameterTransaction.retries > 10)
+    {
+        SetError(error, QStringLiteral("parameter_transaction.retries 应在 1 到 10 之间。"));
+        return false;
+    }
+    if (parameterTransaction.maxUnmatchedFrameLogs < 0 || parameterTransaction.maxUnmatchedFrameLogs > 500)
+    {
+        SetError(error, QStringLiteral("parameter_transaction.max_unmatched_frame_logs 应在 0 到 500 之间。"));
+        return false;
+    }
+
     return true;
 }
 
@@ -203,6 +234,24 @@ bool CanConfig::loadFromFile(const QString& path, CanConfig* out, QString* error
     config.scan.replyTimeoutMs = scan.value(QStringLiteral("reply_timeout_ms")).toInt(35);
     config.scan.interCommandGapMs = scan.value(QStringLiteral("inter_command_gap_ms")).toInt(3);
     config.scan.retries = scan.value(QStringLiteral("retries")).toInt(2);
+
+    QJsonObject parameter = root.value(QStringLiteral("parameter_transaction")).toObject();
+    if (parameter.isEmpty())
+    {
+        parameter = root.value(QStringLiteral("mit_parameter")).toObject();
+    }
+    config.parameterTransaction.stopReplyTimeoutMs =
+        parameter.value(QStringLiteral("stop_reply_timeout_ms")).toInt(150);
+    config.parameterTransaction.settleAfterStopMs =
+        parameter.value(QStringLiteral("settle_after_stop_ms")).toInt(30);
+    config.parameterTransaction.parameterReplyTimeoutMs =
+        parameter.value(QStringLiteral("parameter_reply_timeout_ms")).toInt(250);
+    config.parameterTransaction.retryGapMs =
+        parameter.value(QStringLiteral("retry_gap_ms")).toInt(20);
+    config.parameterTransaction.retries =
+        parameter.value(QStringLiteral("retries")).toInt(3);
+    config.parameterTransaction.maxUnmatchedFrameLogs =
+        parameter.value(QStringLiteral("max_unmatched_frame_logs")).toInt(32);
 
     config.motorToLogicalChannel.clear();
     for (int logical = 0; logical < config.logicalChannels.size(); ++logical)

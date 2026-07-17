@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QString>
 #include <cstdint>
 
@@ -15,31 +16,44 @@ enum class RS03ProtocolType : int
 
 namespace RS03Protocol
 {
-constexpr uint16_t kProtocolParameterIndex = 0x2025;
-
 QString protocolName(RS03ProtocolType protocol);
 QString protocolNameFromStoredValue(int value);
 QString frameToString(const VCI_CAN_OBJ& frame);
 QString uidToHex(const VCI_CAN_OBJ& frame);
 
-VCI_CAN_OBJ makePrivateReadProtocolFrame(int motorId, int hostId);
-VCI_CAN_OBJ makeMitReadProtocolFrame(int motorId);
+VCI_CAN_OBJ makePrivateReadParameterFrame(int motorId, int hostId, uint16_t index);
+VCI_CAN_OBJ makeMitReadParameterFrame(int motorId, uint16_t index);
+VCI_CAN_OBJ makePrivateWriteParameterFrame(
+    int motorId,
+    int hostId,
+    uint16_t index,
+    const QByteArray& payload);
+VCI_CAN_OBJ makeMitWriteParameterFrame(
+    int motorId,
+    uint16_t index,
+    const QByteArray& payload);
+VCI_CAN_OBJ makePrivateSaveParametersFrame(int motorId, int hostId);
+VCI_CAN_OBJ makeMitSaveParametersFrame(int motorId);
+
 VCI_CAN_OBJ makePrivateStopFrame(int motorId, int hostId);
 VCI_CAN_OBJ makeMitStopFrame(int motorId);
 VCI_CAN_OBJ makePrivateSwitchProtocolFrame(int motorId, int hostId, RS03ProtocolType target);
 VCI_CAN_OBJ makeMitSwitchProtocolFrame(int motorId, RS03ProtocolType target);
 
-bool decodePrivateReadProtocolReply(
+bool decodePrivateReadParameterReply(
     const VCI_CAN_OBJ& frame,
     int motorId,
     int hostId,
-    int* storedProtocol);
+    uint16_t expectedIndex,
+    BYTE outputPayload[4],
+    int* responseStatus = nullptr);
 
-bool decodeMitReadProtocolReply(
+bool decodeMitReadParameterReply(
     const VCI_CAN_OBJ& frame,
     int motorId,
-    int* storedProtocol);
-
+    int hostId,
+    uint16_t expectedIndex,
+    BYTE outputPayload[4]);
 
 bool isPrivateFeedbackReply(
     const VCI_CAN_OBJ& frame,
@@ -51,9 +65,21 @@ bool isMitStatusOrFeedbackReply(
     int motorId,
     int hostId);
 
+bool isMitWriteParameterAck(
+    const VCI_CAN_OBJ& frame,
+    int motorId,
+    int hostId,
+    uint16_t expectedIndex,
+    const QByteArray& expectedPayload);
+
 bool isPrivateSwitchAck(
     const VCI_CAN_OBJ& frame,
     int motorId);
+
+bool isMitUidAck(
+    const VCI_CAN_OBJ& frame,
+    int motorId,
+    const VCI_CAN_OBJ& command);
 
 bool isMitSwitchAck(
     const VCI_CAN_OBJ& frame,

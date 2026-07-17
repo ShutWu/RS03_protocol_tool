@@ -1,6 +1,7 @@
 #include "RS03Protocol.h"
 
 #include <QStringList>
+#include <algorithm>
 
 namespace
 {
@@ -20,6 +21,27 @@ bool IsValidTarget(const RS03ProtocolType target)
     return target == RS03ProtocolType::Private ||
            target == RS03ProtocolType::Mit ||
            target == RS03ProtocolType::Canopen;
+}
+
+uint32_t MakePrivateExtendedId(const uint8_t communicationType, const int motorId, const int hostId)
+{
+    return (static_cast<uint32_t>(communicationType & 0x1Fu) << 24) |
+           ((static_cast<uint32_t>(hostId) & 0xFFu) << 8) |
+           (static_cast<uint32_t>(motorId) & 0xFFu);
+}
+
+void CopyPayloadToData(const QByteArray& payload, BYTE* destination)
+{
+    if (destination == nullptr)
+    {
+        return;
+    }
+
+    const int count = std::min(4, payload.size());
+    for (int i = 0; i < count; ++i)
+    {
+        destination[i] = static_cast<BYTE>(static_cast<unsigned char>(payload.at(i)));
+    }
 }
 }
 
@@ -74,33 +96,76 @@ QString RS03Protocol::uidToHex(const VCI_CAN_OBJ& frame)
     return result;
 }
 
-VCI_CAN_OBJ RS03Protocol::makePrivateReadProtocolFrame(const int motorId, const int hostId)
+VCI_CAN_OBJ RS03Protocol::makePrivateReadParameterFrame(
+    const int motorId,
+    const int hostId,
+    const uint16_t index)
 {
-    const uint32_t id = (0x11u << 24) |
-                        ((static_cast<uint32_t>(hostId) & 0xFFu) << 8) |
-                        (static_cast<uint32_t>(motorId) & 0xFFu);
-    VCI_CAN_OBJ frame = MakeBaseFrame(true, id);
-    frame.Data[0] = static_cast<BYTE>(kProtocolParameterIndex & 0xFFu);
-    frame.Data[1] = static_cast<BYTE>((kProtocolParameterIndex >> 8) & 0xFFu);
+    VCI_CAN_OBJ frame = MakeBaseFrame(true, MakePrivateExtendedId(0x11, motorId, hostId));
+    frame.Data[0] = static_cast<BYTE>(index & 0xFFu);
+    frame.Data[1] = static_cast<BYTE>((index >> 8) & 0xFFu);
     return frame;
 }
 
-VCI_CAN_OBJ RS03Protocol::makeMitReadProtocolFrame(const int motorId)
+VCI_CAN_OBJ RS03Protocol::makeMitReadParameterFrame(const int motorId, const uint16_t index)
 {
-    const uint32_t id = (0x03u << 8) |
-                        (static_cast<uint32_t>(motorId) & 0xFFu);
+    const uint32_t id = (0x03u << 8) | (static_cast<uint32_t>(motorId) & 0xFFu);
     VCI_CAN_OBJ frame = MakeBaseFrame(false, id);
-    frame.Data[0] = static_cast<BYTE>(kProtocolParameterIndex & 0xFFu);
-    frame.Data[1] = static_cast<BYTE>((kProtocolParameterIndex >> 8) & 0xFFu);
+    frame.Data[0] = static_cast<BYTE>(index & 0xFFu);
+    frame.Data[1] = static_cast<BYTE>((index >> 8) & 0xFFu);
+    return frame;
+}
+
+VCI_CAN_OBJ RS03Protocol::makePrivateWriteParameterFrame(
+    const int motorId,
+    const int hostId,
+    const uint16_t index,
+    const QByteArray& payload)
+{
+    VCI_CAN_OBJ frame = MakeBaseFrame(true, MakePrivateExtendedId(0x12, motorId, hostId));
+    frame.Data[0] = static_cast<BYTE>(index & 0xFFu);
+    frame.Data[1] = static_cast<BYTE>((index >> 8) & 0xFFu);
+    CopyPayloadToData(payload, &frame.Data[4]);
+    return frame;
+}
+
+VCI_CAN_OBJ RS03Protocol::makeMitWriteParameterFrame(
+    const int motorId,
+    const uint16_t index,
+    const QByteArray& payload)
+{
+    const uint32_t id = (0x04u << 8) | (static_cast<uint32_t>(motorId) & 0xFFu);
+    VCI_CAN_OBJ frame = MakeBaseFrame(false, id);
+    frame.Data[0] = static_cast<BYTE>(index & 0xFFu);
+    frame.Data[1] = static_cast<BYTE>((index >> 8) & 0xFFu);
+    CopyPayloadToData(payload, &frame.Data[4]);
+    return frame;
+}
+
+VCI_CAN_OBJ RS03Protocol::makePrivateSaveParametersFrame(const int motorId, const int hostId)
+{
+    VCI_CAN_OBJ frame = MakeBaseFrame(true, MakePrivateExtendedId(0x16, motorId, hostId));
+    for (int i = 0; i < 8; ++i)
+    {
+        frame.Data[i] = static_cast<BYTE>(i + 1);
+    }
+    return frame;
+}
+
+VCI_CAN_OBJ RS03Protocol::makeMitSaveParametersFrame(const int motorId)
+{
+    VCI_CAN_OBJ frame = MakeBaseFrame(false, static_cast<uint32_t>(motorId) & 0x7FFu);
+    for (int i = 0; i < 7; ++i)
+    {
+        frame.Data[i] = 0xFF;
+    }
+    frame.Data[7] = 0xF8;
     return frame;
 }
 
 VCI_CAN_OBJ RS03Protocol::makePrivateStopFrame(const int motorId, const int hostId)
 {
-    const uint32_t id = (0x04u << 24) |
-                        ((static_cast<uint32_t>(hostId) & 0xFFu) << 8) |
-                        (static_cast<uint32_t>(motorId) & 0xFFu);
-    return MakeBaseFrame(true, id);
+    return MakeBaseFrame(true, MakePrivateExtendedId(0x04, motorId, hostId));
 }
 
 VCI_CAN_OBJ RS03Protocol::makeMitStopFrame(const int motorId)
@@ -119,10 +184,7 @@ VCI_CAN_OBJ RS03Protocol::makePrivateSwitchProtocolFrame(
     const int hostId,
     const RS03ProtocolType target)
 {
-    const uint32_t id = (0x19u << 24) |
-                        ((static_cast<uint32_t>(hostId) & 0xFFu) << 8) |
-                        (static_cast<uint32_t>(motorId) & 0xFFu);
-    VCI_CAN_OBJ frame = MakeBaseFrame(true, id);
+    VCI_CAN_OBJ frame = MakeBaseFrame(true, MakePrivateExtendedId(0x19, motorId, hostId));
     frame.Data[0] = 0x01;
     frame.Data[1] = 0x02;
     frame.Data[2] = 0x03;
@@ -148,13 +210,15 @@ VCI_CAN_OBJ RS03Protocol::makeMitSwitchProtocolFrame(
     return frame;
 }
 
-bool RS03Protocol::decodePrivateReadProtocolReply(
+bool RS03Protocol::decodePrivateReadParameterReply(
     const VCI_CAN_OBJ& frame,
     const int motorId,
     const int hostId,
-    int* storedProtocol)
+    const uint16_t expectedIndex,
+    BYTE outputPayload[4],
+    int* responseStatus)
 {
-    if (storedProtocol == nullptr || frame.ExternFlag != 1 || frame.DataLen != 8)
+    if (frame.ExternFlag != 1 || frame.DataLen != 8)
     {
         return false;
     }
@@ -167,41 +231,65 @@ bool RS03Protocol::decodePrivateReadProtocolReply(
                            (static_cast<uint16_t>(frame.Data[1]) << 8);
 
     if (communicationType != 0x11 ||
-        status != 0x00 ||
         responseMotorId != static_cast<uint8_t>(motorId) ||
         responseHostId != static_cast<uint8_t>(hostId) ||
-        index != kProtocolParameterIndex)
+        index != expectedIndex)
     {
         return false;
     }
 
-    *storedProtocol = static_cast<int>(frame.Data[4]);
+    if (responseStatus != nullptr)
+    {
+        *responseStatus = status;
+    }
+
+    if (outputPayload != nullptr)
+    {
+        for (int i = 0; i < 4; ++i)
+        {
+            outputPayload[i] = frame.Data[i + 4];
+        }
+    }
     return true;
 }
 
-bool RS03Protocol::decodeMitReadProtocolReply(
+bool RS03Protocol::decodeMitReadParameterReply(
     const VCI_CAN_OBJ& frame,
     const int motorId,
-    int* storedProtocol)
+    const int hostId,
+    const uint16_t expectedIndex,
+    BYTE outputPayload[4])
 {
-    if (storedProtocol == nullptr || frame.ExternFlag != 0 || frame.DataLen != 8)
+    if (frame.ExternFlag != 0 || frame.DataLen != 8)
     {
         return false;
     }
 
-    const uint8_t mode = static_cast<uint8_t>((frame.ID >> 8) & 0x07u);
-    const uint8_t responseMotorId = static_cast<uint8_t>(frame.ID & 0xFFu);
     const uint16_t index = static_cast<uint16_t>(frame.Data[0]) |
                            (static_cast<uint16_t>(frame.Data[1]) << 8);
-
-    if (mode != 0x03 ||
-        responseMotorId != static_cast<uint8_t>(motorId) ||
-        index != kProtocolParameterIndex)
+    if (index != expectedIndex)
     {
         return false;
     }
 
-    *storedProtocol = static_cast<int>(frame.Data[4]);
+    // RS03 的 MIT 参数读取请求使用 0x300 + motorId。
+    // 实机固件 0.3.1.41 的应答会发往主机 CAN ID，例如默认主机 ID 0xFD。
+    // 部分说明书版本把应答画成 0x300 + motorId，因此同时兼容两种形式。
+    const uint32_t manualReplyId =
+        (0x03u << 8) | (static_cast<uint32_t>(motorId) & 0xFFu);
+    const uint32_t hostReplyId = static_cast<uint32_t>(hostId) & 0x7FFu;
+    if (frame.ID != manualReplyId && frame.ID != hostReplyId)
+    {
+        return false;
+    }
+
+    if (outputPayload != nullptr)
+    {
+        for (int i = 0; i < 4; ++i)
+        {
+            outputPayload[i] = frame.Data[i + 4];
+        }
+    }
     return true;
 }
 
@@ -235,9 +323,49 @@ bool RS03Protocol::isMitStatusOrFeedbackReply(
            frame.Data[0] == static_cast<uint8_t>(motorId);
 }
 
-bool RS03Protocol::isPrivateSwitchAck(
+bool RS03Protocol::isMitWriteParameterAck(
     const VCI_CAN_OBJ& frame,
-    const int motorId)
+    const int motorId,
+    const int hostId,
+    const uint16_t expectedIndex,
+    const QByteArray& expectedPayload)
+{
+    if (frame.ExternFlag != 0 || frame.DataLen != 8)
+    {
+        return false;
+    }
+
+    const uint16_t index = static_cast<uint16_t>(frame.Data[0]) |
+                           (static_cast<uint16_t>(frame.Data[1]) << 8);
+    if (index != expectedIndex || frame.Data[2] != 0 || frame.Data[3] != 0)
+    {
+        return false;
+    }
+
+    const uint32_t manualReplyId =
+        (0x04u << 8) | (static_cast<uint32_t>(motorId) & 0xFFu);
+    const uint32_t hostReplyId = static_cast<uint32_t>(hostId) & 0x7FFu;
+    if (frame.ID != manualReplyId && frame.ID != hostReplyId)
+    {
+        return false;
+    }
+
+    // MIT 指令15应答会回显参数索引和写入数据。
+    // 对于不足4字节的类型，发送端已将其余字节补0，因此按4字节比较。
+    for (int i = 0; i < 4; ++i)
+    {
+        const BYTE expected = i < expectedPayload.size()
+            ? static_cast<BYTE>(static_cast<unsigned char>(expectedPayload.at(i)))
+            : static_cast<BYTE>(0);
+        if (frame.Data[i + 4] != expected)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RS03Protocol::isPrivateSwitchAck(const VCI_CAN_OBJ& frame, const int motorId)
 {
     if (frame.ExternFlag != 1 || frame.DataLen != 8)
     {
@@ -253,10 +381,10 @@ bool RS03Protocol::isPrivateSwitchAck(
            destination == 0xFE;
 }
 
-bool RS03Protocol::isMitSwitchAck(
+bool RS03Protocol::isMitUidAck(
     const VCI_CAN_OBJ& frame,
     const int motorId,
-    const RS03ProtocolType target)
+    const VCI_CAN_OBJ& command)
 {
     if (frame.ExternFlag != 0 ||
         frame.DataLen != 8 ||
@@ -265,7 +393,7 @@ bool RS03Protocol::isMitSwitchAck(
         return false;
     }
 
-    const VCI_CAN_OBJ command = makeMitSwitchProtocolFrame(motorId, target);
+    // 避免把某些CAN驱动的本地回显误判为电机UID应答。
     for (int i = 0; i < 8; ++i)
     {
         if (frame.Data[i] != command.Data[i])
@@ -273,6 +401,13 @@ bool RS03Protocol::isMitSwitchAck(
             return true;
         }
     }
-
     return false;
+}
+
+bool RS03Protocol::isMitSwitchAck(
+    const VCI_CAN_OBJ& frame,
+    const int motorId,
+    const RS03ProtocolType target)
+{
+    return isMitUidAck(frame, motorId, makeMitSwitchProtocolFrame(motorId, target));
 }

@@ -20,6 +20,16 @@ struct ScanConfig
     int retries = 2;
 };
 
+struct ParameterTransactionConfig
+{
+    int stopReplyTimeoutMs = 150;
+    int settleAfterStopMs = 30;
+    int parameterReplyTimeoutMs = 250;
+    int retryGapMs = 20;
+    int retries = 3;
+    int maxUnmatchedFrameLogs = 32;
+};
+
 struct CanConfig
 {
     int bitrate = 1000000;
@@ -27,6 +37,7 @@ struct CanConfig
     QStringList deviceSerialNumbers;
     QVector<LogicalChannelConfig> logicalChannels;
     ScanConfig scan;
+    ParameterTransactionConfig parameterTransaction;
 
     QHash<int, int> motorToLogicalChannel;
 

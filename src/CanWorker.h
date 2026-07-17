@@ -9,6 +9,7 @@
 
 #include "CanAdapter.h"
 #include "CanConfig.h"
+#include "RS03Parameter.h"
 #include "RS03Protocol.h"
 
 struct MotorProtocolStatus
@@ -40,6 +41,10 @@ public slots:
     void scanAll();
     void convertSelected(const QString& commaSeparatedMotorIds, int targetProtocol);
 
+    void readMotorParameters(int motorId, const QString& commaSeparatedIndexes);
+    void writeMotorParameter(int motorId, int parameterIndex, const QString& valueText, bool saveAfterWrite);
+    void saveMotorParameters(int motorId);
+
 signals:
     void configLoaded(bool ok, const QString& message);
     void deviceSummary(const QString& summary);
@@ -59,6 +64,26 @@ signals:
     void logMessage(const QString& message);
     void operationFinished(const QString& message);
 
+    void parameterSessionStarted(
+        int motorId,
+        const QString& protocolName,
+        int total,
+        const QString& message);
+    void parameterReadResult(
+        int motorId,
+        int parameterIndex,
+        bool ok,
+        const QString& value,
+        const QString& rawHex,
+        const QString& message);
+    void parameterWriteResult(
+        int motorId,
+        int parameterIndex,
+        bool ok,
+        const QString& value,
+        const QString& message);
+    void parameterSessionFinished(int motorId, const QString& message);
+
 private:
     MotorProtocolStatus probeMotor(int motorId, bool allowMitStopFallback);
     bool waitForFrame(
@@ -66,6 +91,13 @@ private:
         int timeoutMs,
         const std::function<bool(const VCI_CAN_OBJ&)>& matcher,
         VCI_CAN_OBJ* matchedFrame);
+    bool waitForFrameVerbose(
+        int logicalChannel,
+        int timeoutMs,
+        const std::function<bool(const VCI_CAN_OBJ&)>& matcher,
+        VCI_CAN_OBJ* matchedFrame,
+        const QString& context,
+        int* observedFrameCount = nullptr);
     bool transmitWithLog(int logicalChannel, const VCI_CAN_OBJ& frame, const QString& purpose);
     bool issueSwitchCommand(
         const MotorProtocolStatus& status,
@@ -75,6 +107,32 @@ private:
     void emitMotorStatus(const MotorProtocolStatus& status);
     void setBusy(bool busy);
     QList<int> parseMotorIds(const QString& text) const;
+
+    QList<uint16_t> parseParameterIndexes(const QString& text) const;
+    bool prepareParameterSession(int motorId, MotorProtocolStatus* status, QString* error);
+    bool stopMotorForParameterAccess(const MotorProtocolStatus& status, QString* error);
+    bool readSingleParameter(
+        const MotorProtocolStatus& status,
+        const RS03ParameterDefinition& definition,
+        QString* value,
+        QString* rawHex,
+        QByteArray* rawPayload,
+        QString* error);
+    bool writeSingleParameter(
+        const MotorProtocolStatus& status,
+        const RS03ParameterDefinition& definition,
+        const QByteArray& payload,
+        QString* error);
+    bool saveParametersInternal(
+        const MotorProtocolStatus& status,
+        QString* uid,
+        QString* error);
+    bool verifyParameterPayload(
+        const MotorProtocolStatus& status,
+        const RS03ParameterDefinition& definition,
+        const QByteArray& expectedPayload,
+        QString* readValue,
+        QString* error);
 
     CanConfig config_;
     QString configPath_;

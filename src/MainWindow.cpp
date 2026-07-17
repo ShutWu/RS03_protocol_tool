@@ -2,14 +2,13 @@
 
 #include "CanConfig.h"
 #include "CanWorker.h"
+#include "ParameterWindow.h"
 #include "RS03Protocol.h"
 
-#include <QApplication>
 #include <QCheckBox>
 #include <QDateTime>
 #include <QFile>
 #include <QFileDialog>
-#include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -39,6 +38,7 @@ enum TableColumn
     ColumnDetection,
     ColumnPending,
     ColumnResult,
+    ColumnParameters,
     ColumnUid,
     ColumnCount
 };
@@ -79,6 +79,15 @@ MainWindow::MainWindow(const QString& initialConfigPath, QWidget* parent)
 
 MainWindow::~MainWindow()
 {
+    const QList<QPointer<ParameterWindow>> windows = parameterWindows_.values();
+    for (const QPointer<ParameterWindow>& window : windows)
+    {
+        if (!window.isNull())
+        {
+            window->close();
+        }
+    }
+
     if (worker_ != nullptr && workerThread_.isRunning())
     {
         QMetaObject::invokeMethod(worker_, "closeCan", Qt::BlockingQueuedConnection);
@@ -89,8 +98,8 @@ MainWindow::~MainWindow()
 
 void MainWindow::buildUi()
 {
-    setWindowTitle(QStringLiteral("RS03 协议批量转换工具"));
-    resize(1280, 820);
+    setWindowTitle(QStringLiteral("RS03 协议批量转换与双协议参数工具 v1.5"));
+    resize(1440, 860);
 
     auto* central = new QWidget(this);
     auto* root = new QVBoxLayout(central);
@@ -127,7 +136,7 @@ void MainWindow::buildUi()
     configLayout->addWidget(deviceLabel_);
     root->addWidget(configGroup);
 
-    auto* operationGroup = new QGroupBox(QStringLiteral("扫描与协议转换"), central);
+    auto* operationGroup = new QGroupBox(QStringLiteral("扫描、协议转换与参数访问"), central);
     auto* operationLayout = new QVBoxLayout(operationGroup);
 
     auto* operationButtons = new QHBoxLayout;
@@ -150,7 +159,7 @@ void MainWindow::buildUi()
     operationLayout->addWidget(safetyCheckBox_);
 
     auto* safetyNotice = new QLabel(
-        QStringLiteral("协议切换不会立即改变当前通信方式。写入成功后必须将电机电源完全断电，再重新上电，然后重新扫描验证。程序不会发送使能或运动指令。"),
+        QStringLiteral("协议切换写入成功后必须将电机电源完全断电再重新上电。每个电机行末的“参数表”按钮打开公开的0x70xx单参数窗口。参数读写前也会发送停止帧。"),
         operationGroup);
     safetyNotice->setWordWrap(true);
     operationLayout->addWidget(safetyNotice);
@@ -162,12 +171,12 @@ void MainWindow::buildUi()
         QStringLiteral("逻辑通道"),
         QStringLiteral("在线"),
         QStringLiteral("当前活动协议"),
-        QStringLiteral("重启目标值"),
+        QStringLiteral("本次写入目标"),
         QStringLiteral("判定方式"),
         QStringLiteral("待重启状态"),
         QStringLiteral("最近结果"),
-        QStringLiteral("MCU UID")
-    });
+        QStringLiteral("参数表"),
+        QStringLiteral("MCU UID")});
     motorTable_->verticalHeader()->setVisible(false);
     motorTable_->setAlternatingRowColors(true);
     motorTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -193,7 +202,7 @@ void MainWindow::buildUi()
     auto* logLayout = new QVBoxLayout(logGroup);
     logEdit_ = new QPlainTextEdit(logGroup);
     logEdit_->setReadOnly(true);
-    logEdit_->setMaximumBlockCount(5000);
+    logEdit_->setMaximumBlockCount(10000);
     logEdit_->setMinimumHeight(150);
     logLayout->addWidget(logEdit_);
     root->addWidget(logGroup);
@@ -293,14 +302,23 @@ void MainWindow::populateRowsFromConfig()
         motorTable_->setItem(row, ColumnChannel, MakeReadOnlyItem(channel));
         motorTable_->setItem(row, ColumnOnline, MakeReadOnlyItem(QStringLiteral("未知")));
         motorTable_->setItem(row, ColumnActiveProtocol, MakeReadOnlyItem(QStringLiteral("未知")));
-        motorTable_->setItem(row, ColumnStoredProtocol, MakeReadOnlyItem(QStringLiteral("未知")));
+        motorTable_->setItem(row, ColumnStoredProtocol, MakeReadOnlyItem(QStringLiteral("-")));
         motorTable_->setItem(row, ColumnDetection, MakeReadOnlyItem());
         motorTable_->setItem(row, ColumnPending, MakeReadOnlyItem());
         motorTable_->setItem(row, ColumnResult, MakeReadOnlyItem());
         motorTable_->setItem(row, ColumnUid, MakeReadOnlyItem());
+
+        auto* parameterButton = new QPushButton(QStringLiteral("参数表"), motorTable_);
+        parameterButton->setProperty("motorId", id);
+        connect(parameterButton, &QPushButton::clicked, this, [this, parameterButton]
+        {
+            openParameterWindow(parameterButton->property("motorId").toInt());
+        });
+        motorTable_->setCellWidget(row, ColumnParameters, parameterButton);
     }
     allSelected_ = false;
     selectAllButton_->setText(QStringLiteral("全选"));
+    updateControls();
 }
 
 void MainWindow::selectAllMotors()
@@ -393,6 +411,83 @@ void MainWindow::convertToPrivate()
     startConversion(static_cast<int>(RS03ProtocolType::Private), QStringLiteral("私有协议"));
 }
 
+void MainWindow::openParameterWindow(const int motorId)
+{
+    if (motorId < 1 || motorId > 18)
+    {
+        return;
+    }
+
+    QPointer<ParameterWindow> existing = parameterWindows_.value(motorId);
+    if (!existing.isNull())
+    {
+        existing->show();
+        existing->raise();
+        existing->activateWindow();
+        return;
+    }
+
+    auto* window = new ParameterWindow(motorId, this);
+    parameterWindows_.insert(motorId, window);
+
+    const int row = rowForMotorId(motorId);
+    if (row >= 0)
+    {
+        const QTableWidgetItem* protocolItem = motorTable_->item(row, ColumnActiveProtocol);
+        window->setInitialProtocolText(protocolItem == nullptr ? QStringLiteral("未知") : protocolItem->text());
+    }
+    window->setCanAvailable(canOpen_);
+    window->setExternalBusy(busy_);
+
+    connect(window, &ParameterWindow::readRequested, this,
+            [this](const int id, const QString& indexes)
+            {
+                QMetaObject::invokeMethod(
+                    worker_,
+                    "readMotorParameters",
+                    Qt::QueuedConnection,
+                    Q_ARG(int, id),
+                    Q_ARG(QString, indexes));
+            });
+    connect(window, &ParameterWindow::writeRequested, this,
+            [this](const int id, const int index, const QString& value, const bool saveAfter)
+            {
+                QMetaObject::invokeMethod(
+                    worker_,
+                    "writeMotorParameter",
+                    Qt::QueuedConnection,
+                    Q_ARG(int, id),
+                    Q_ARG(int, index),
+                    Q_ARG(QString, value),
+                    Q_ARG(bool, saveAfter));
+            });
+    connect(window, &ParameterWindow::saveRequested, this,
+            [this](const int id)
+            {
+                QMetaObject::invokeMethod(
+                    worker_,
+                    "saveMotorParameters",
+                    Qt::QueuedConnection,
+                    Q_ARG(int, id));
+            });
+
+    connect(worker_, &CanWorker::parameterSessionStarted,
+            window, &ParameterWindow::onParameterSessionStarted);
+    connect(worker_, &CanWorker::parameterReadResult,
+            window, &ParameterWindow::onParameterReadResult);
+    connect(worker_, &CanWorker::parameterWriteResult,
+            window, &ParameterWindow::onParameterWriteResult);
+    connect(worker_, &CanWorker::parameterSessionFinished,
+            window, &ParameterWindow::onParameterSessionFinished);
+
+    connect(window, &QObject::destroyed, this, [this, motorId]
+    {
+        parameterWindows_.remove(motorId);
+    });
+
+    window->show();
+}
+
 void MainWindow::onConfigLoaded(const bool ok, const QString& message)
 {
     configReady_ = ok;
@@ -466,6 +561,12 @@ void MainWindow::onMotorUpdated(
     motorTable_->item(row, ColumnPending)->setText(pendingText);
     motorTable_->item(row, ColumnResult)->setText(resultText);
     motorTable_->item(row, ColumnUid)->setText(uid);
+
+    QPointer<ParameterWindow> window = parameterWindows_.value(motorId);
+    if (!window.isNull())
+    {
+        window->setInitialProtocolText(activeProtocol);
+    }
 }
 
 void MainWindow::appendLog(const QString& message)
@@ -480,6 +581,18 @@ void MainWindow::showOperationFinished(const QString& message)
     appendLog(message);
 }
 
+void MainWindow::updateParameterWindows()
+{
+    for (auto it = parameterWindows_.begin(); it != parameterWindows_.end(); ++it)
+    {
+        if (!it.value().isNull())
+        {
+            it.value()->setCanAvailable(canOpen_);
+            it.value()->setExternalBusy(busy_);
+        }
+    }
+}
+
 void MainWindow::updateControls()
 {
     browseButton_->setEnabled(!busy_);
@@ -492,6 +605,15 @@ void MainWindow::updateControls()
     toMitButton_->setEnabled(!busy_ && canOpen_ && safetyCheckBox_->isChecked());
     toPrivateButton_->setEnabled(!busy_ && canOpen_ && safetyCheckBox_->isChecked());
     exportButton_->setEnabled(!busy_);
+
+    for (int row = 0; row < motorTable_->rowCount(); ++row)
+    {
+        if (auto* button = qobject_cast<QPushButton*>(motorTable_->cellWidget(row, ColumnParameters)))
+        {
+            button->setEnabled(!busy_ && canOpen_);
+        }
+    }
+    updateParameterWindows();
 }
 
 QString MainWindow::csvEscape(const QString& text)
@@ -524,7 +646,7 @@ void MainWindow::exportCsv()
 
     QTextStream stream(&file);
     stream.setCodec("UTF-8");
-    stream << "motor_id,logical_channel,online,active_protocol,stored_protocol,detection,pending,result,mcu_uid\n";
+    stream << "motor_id,logical_channel,online,active_protocol,session_target_protocol,detection,pending,result,mcu_uid\n";
 
     for (int row = 0; row < motorTable_->rowCount(); ++row)
     {
