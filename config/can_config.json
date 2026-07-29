@@ -2,8 +2,7 @@
   "bitrate": 1000000,
   "host_id": 253,
   "device_serial_numbers": [
-    "31F1000638D",
-    "31F10006403"
+    "31F100062AA","31F10005B51"
   ],
   "logical_channels": [
     {

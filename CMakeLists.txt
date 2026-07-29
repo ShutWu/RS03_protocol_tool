@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(rs03_protocol_tool VERSION 1.5.0 LANGUAGES CXX)
+project(rs03_protocol_tool VERSION 1.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

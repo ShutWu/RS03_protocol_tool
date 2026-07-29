@@ -555,6 +555,78 @@ bool CanWorker::issueSwitchCommand(
     return false;
 }
 
+bool CanWorker::issuePrivateSetMechanicalZeroCommand(
+    const MotorProtocolStatus& status,
+    QString* error)
+{
+    if (status.activeProtocol != RS03ProtocolType::Private)
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("当前不是私有协议，拒绝发送通信类型6机械置零命令。");
+        }
+        return false;
+    }
+
+    const int id = status.motorId;
+    const int logical = status.logicalChannel;
+    const VCI_CAN_OBJ command =
+        RS03Protocol::makePrivateSetMechanicalZeroFrame(id, config_.hostId);
+
+    const auto matcher = [id, this](const VCI_CAN_OBJ& frame)
+    {
+        return RS03Protocol::isPrivateFeedbackReply(frame, id, config_.hostId);
+    };
+
+    adapter_.drain(logical, 512);
+    for (int attempt = 1; attempt <= config_.parameterTransaction.retries; ++attempt)
+    {
+        const QString context = QStringLiteral(
+            "设置电机 %1 私有协议机械零位，尝试 %2/%3")
+                                    .arg(id)
+                                    .arg(attempt)
+                                    .arg(config_.parameterTransaction.retries);
+        if (!transmitWithLog(logical, command, context))
+        {
+            if (attempt < config_.parameterTransaction.retries)
+            {
+                QThread::msleep(static_cast<unsigned long>(
+                    config_.parameterTransaction.retryGapMs));
+            }
+            continue;
+        }
+
+        VCI_CAN_OBJ reply{};
+        int observed = 0;
+        if (waitForFrameVerbose(
+                logical,
+                config_.parameterTransaction.parameterReplyTimeoutMs,
+                matcher,
+                &reply,
+                context,
+                &observed))
+        {
+            emit logMessage(QStringLiteral(
+                "电机 %1 私有协议通信类型6机械零位应答已确认。")
+                                .arg(id));
+            return true;
+        }
+
+        if (attempt < config_.parameterTransaction.retries)
+        {
+            QThread::msleep(static_cast<unsigned long>(
+                config_.parameterTransaction.retryGapMs));
+        }
+    }
+
+    if (error != nullptr)
+    {
+        *error = QStringLiteral(
+            "未收到私有协议通信类型6对应的通信类型2反馈，不能确认机械零位已写入。");
+    }
+    return false;
+}
+
 void CanWorker::convertSelected(
     const QString& commaSeparatedMotorIds,
     const int targetProtocol)
@@ -648,6 +720,274 @@ void CanWorker::convertSelected(
                                 .arg(failedCount);
     emit logMessage(summary);
     emit operationFinished(summary);
+    setBusy(false);
+}
+
+void CanWorker::setMotorMechanicalZero(const int motorId)
+{
+    if (busy_)
+    {
+        return;
+    }
+    if (!adapter_.isOpen())
+    {
+        emit operationFinished(QStringLiteral("请先打开 CAN。"));
+        return;
+    }
+    if (motorId < 1 || motorId > 18)
+    {
+        emit operationFinished(QStringLiteral("无效的电机 ID。只允许 1 至 18。"));
+        return;
+    }
+
+    setBusy(true);
+    emit progressChanged(0, 1, QStringLiteral("准备设置电机 %1 机械零位").arg(motorId));
+    emit logMessage(QStringLiteral("开始设置单个电机机械零位。目标电机 ID=%1。")
+                        .arg(motorId));
+
+    MotorProtocolStatus status = probeMotor(motorId, true);
+    motorStatus_.insert(motorId, status);
+    emitMotorStatus(status);
+
+    auto finishFailure = [this, motorId, &status](const QString& reason)
+    {
+        status.resultText = QStringLiteral("机械零位设置失败：%1").arg(reason);
+        status.pendingText.clear();
+        motorStatus_.insert(motorId, status);
+        emitMotorStatus(status);
+        emit progressChanged(1, 1, QStringLiteral("电机 %1 置零失败").arg(motorId));
+        emit logMessage(status.resultText);
+        emit operationFinished(status.resultText);
+        setBusy(false);
+    };
+
+    if (!status.online ||
+        (status.activeProtocol != RS03ProtocolType::Private &&
+         status.activeProtocol != RS03ProtocolType::Mit))
+    {
+        finishFailure(QStringLiteral("未识别到私有协议或 MIT 协议应答"));
+        return;
+    }
+
+    QString zeroError;
+
+    if (status.activeProtocol == RS03ProtocolType::Private)
+    {
+        QString stopError;
+        if (!stopMotorForParameterAccess(status, &stopError))
+        {
+            finishFailure(QStringLiteral("私有协议停止确认失败：%1").arg(stopError));
+            return;
+        }
+
+        if (!issuePrivateSetMechanicalZeroCommand(status, &zeroError))
+        {
+            finishFailure(zeroError);
+            return;
+        }
+    }
+    else
+    {
+        const int logical = status.logicalChannel;
+
+        auto sendMitFrame = [this, logical](
+                                const VCI_CAN_OBJ& frame,
+                                const QString& purpose,
+                                QString* error) -> bool
+        {
+            if (!transmitWithLog(logical, frame, purpose))
+            {
+                if (error != nullptr)
+                {
+                    *error = QStringLiteral("%1发送失败").arg(purpose);
+                }
+                return false;
+            }
+            return true;
+        };
+
+        auto sendBestEffort = [this, &sendMitFrame](
+                                  const VCI_CAN_OBJ& frame,
+                                  const QString& purpose)
+        {
+            QString ignoredError;
+            if (!sendMitFrame(frame, purpose, &ignoredError))
+            {
+                emit logMessage(QStringLiteral("警告：%1。请保持电机失能并检查运行模式。")
+                                    .arg(ignoredError));
+            }
+        };
+
+        const VCI_CAN_OBJ disableFrame =
+            RS03Protocol::makeMitStopFrame(motorId);
+        const VCI_CAN_OBJ mitModeFrame =
+            RS03Protocol::makeMitSetRunModeFrame(
+                motorId,
+                RS03MitRunMode::Mit);
+        const VCI_CAN_OBJ zeroFrame =
+            RS03Protocol::makeMitSetMechanicalZeroFrame(motorId);
+        const VCI_CAN_OBJ positionModeFrame =
+            RS03Protocol::makeMitSetRunModeFrame(
+                motorId,
+                RS03MitRunMode::Position);
+
+        QString stepError;
+        if (!sendMitFrame(
+                disableFrame,
+                QStringLiteral("电机 %1 MIT 置零步骤1/7：首次失能").arg(motorId),
+                &stepError))
+        {
+            finishFailure(stepError);
+            return;
+        }
+        QThread::msleep(10);
+
+        if (!sendMitFrame(
+                mitModeFrame,
+                QStringLiteral("电机 %1 MIT 置零步骤2/7：切换到运控模式")
+                    .arg(motorId),
+                &stepError))
+        {
+            sendBestEffort(
+                disableFrame,
+                QStringLiteral("电机 %1 MIT 置零异常处理：再次失能").arg(motorId));
+            finishFailure(stepError);
+            return;
+        }
+        QThread::msleep(10);
+
+        // SetAllJointMotorControlMode(..., restore_enable=false) 在模式切换后
+        // 会再次发送失能帧。单电机工具保留这一安全步骤。
+        if (!sendMitFrame(
+                disableFrame,
+                QStringLiteral("电机 %1 MIT 置零步骤3/7：运控模式下再次失能")
+                    .arg(motorId),
+                &stepError))
+        {
+            finishFailure(stepError);
+            return;
+        }
+        QThread::msleep(10);
+
+        if (!sendMitFrame(
+                zeroFrame,
+                QStringLiteral("电机 %1 MIT 置零步骤4/7：写入当前机械零位")
+                    .arg(motorId),
+                &stepError))
+        {
+            sendBestEffort(
+                positionModeFrame,
+                QStringLiteral("电机 %1 MIT 置零异常处理：切回伺服位控")
+                    .arg(motorId));
+            QThread::msleep(10);
+            sendBestEffort(
+                disableFrame,
+                QStringLiteral("电机 %1 MIT 置零异常处理：最终失能").arg(motorId));
+            finishFailure(stepError);
+            return;
+        }
+
+        // 与 robot_main 中 ExecuteAllJointMotorsZero 保持一致，
+        // 给电机足够时间完成机械零位写入。
+        QThread::msleep(100);
+
+        // 切回伺服位控前，SetAllJointMotorControlMode 会先失能。
+        if (!sendMitFrame(
+                disableFrame,
+                QStringLiteral("电机 %1 MIT 置零步骤5/7：切回位控前失能")
+                    .arg(motorId),
+                &stepError))
+        {
+            sendBestEffort(
+                positionModeFrame,
+                QStringLiteral("电机 %1 MIT 置零异常处理：尝试切回伺服位控")
+                    .arg(motorId));
+            QThread::msleep(10);
+            sendBestEffort(
+                disableFrame,
+                QStringLiteral("电机 %1 MIT 置零异常处理：最终失能").arg(motorId));
+            finishFailure(QStringLiteral(
+                "机械零位命令已经发送，但切回伺服位控前的失能帧发送失败：%1")
+                              .arg(stepError));
+            return;
+        }
+        QThread::msleep(10);
+
+        if (!sendMitFrame(
+                positionModeFrame,
+                QStringLiteral("电机 %1 MIT 置零步骤6/7：切回伺服位控")
+                    .arg(motorId),
+                &stepError))
+        {
+            sendBestEffort(
+                disableFrame,
+                QStringLiteral("电机 %1 MIT 置零异常处理：最终失能").arg(motorId));
+            finishFailure(QStringLiteral(
+                "机械零位命令已经发送，但切回伺服位控失败：%1。请保持电机失能并手动检查模式。")
+                              .arg(stepError));
+            return;
+        }
+        QThread::msleep(10);
+
+        if (!sendMitFrame(
+                disableFrame,
+                QStringLiteral("电机 %1 MIT 置零步骤7/7：伺服位控下最终失能")
+                    .arg(motorId),
+                &stepError))
+        {
+            finishFailure(QStringLiteral(
+                "机械零位命令和伺服位控切换已经发送，但最终失能帧发送失败：%1")
+                              .arg(stepError));
+            return;
+        }
+        QThread::msleep(10);
+
+        emit logMessage(QStringLiteral(
+            "电机 %1 已按 robot_main 的实际内部顺序完成 MIT 置零帧发送："
+            "首次失能 -> MIT运控 -> 再次失能 -> 写零位 -> "
+            "切回位控前失能 -> 伺服位控 -> 最终失能。")
+                            .arg(motorId));
+    }
+
+    QString verificationText;
+    const RS03ParameterDefinition* mechPosDefinition = RS03Parameter::find(0x7019);
+    if (mechPosDefinition != nullptr)
+    {
+        QString mechPosValue;
+        QString rawHex;
+        QByteArray rawPayload;
+        QString readError;
+        if (readSingleParameter(
+                status,
+                *mechPosDefinition,
+                &mechPosValue,
+                &rawHex,
+                &rawPayload,
+                &readError))
+        {
+            verificationText = QStringLiteral("，mechPos 回读=%1 rad")
+                                   .arg(mechPosValue);
+        }
+        else
+        {
+            verificationText = QStringLiteral(
+                "，置零帧已完成，但 mechPos 辅助回读失败：%1")
+                                   .arg(readError);
+        }
+    }
+
+    status.online = true;
+    status.detectionMethod = status.activeProtocol == RS03ProtocolType::Mit
+        ? QStringLiteral("单电机置零，复用 robot_main MIT 特殊帧顺序")
+        : QStringLiteral("单电机置零，私有协议通信类型6");
+    status.pendingText.clear();
+    status.resultText = QStringLiteral("机械零位设置流程完成%1")
+                            .arg(verificationText);
+    motorStatus_.insert(motorId, status);
+    emitMotorStatus(status);
+    emit progressChanged(1, 1, QStringLiteral("电机 %1 机械零位设置完成").arg(motorId));
+    emit logMessage(status.resultText);
+    emit operationFinished(status.resultText);
     setBusy(false);
 }
 

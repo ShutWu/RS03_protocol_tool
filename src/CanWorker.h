@@ -40,6 +40,7 @@ public slots:
     void closeCan();
     void scanAll();
     void convertSelected(const QString& commaSeparatedMotorIds, int targetProtocol);
+    void setMotorMechanicalZero(int motorId);
 
     void readMotorParameters(int motorId, const QString& commaSeparatedIndexes);
     void writeMotorParameter(int motorId, int parameterIndex, const QString& valueText, bool saveAfterWrite);
@@ -103,6 +104,9 @@ private:
         const MotorProtocolStatus& status,
         RS03ProtocolType target,
         QString* uid,
+        QString* error);
+    bool issuePrivateSetMechanicalZeroCommand(
+        const MotorProtocolStatus& status,
         QString* error);
     void emitMotorStatus(const MotorProtocolStatus& status);
     void setBusy(bool busy);

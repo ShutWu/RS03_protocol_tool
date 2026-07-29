@@ -30,6 +30,7 @@ private slots:
     void scanAllMotors();
     void convertToMit();
     void convertToPrivate();
+    void setMotorMechanicalZero(int motorId);
     void exportCsv();
     void openParameterWindow(int motorId);
 

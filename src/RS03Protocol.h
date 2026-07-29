@@ -14,6 +14,13 @@ enum class RS03ProtocolType : int
     Mit = 2
 };
 
+enum class RS03MitRunMode : uint8_t
+{
+    Mit = 0,
+    Position = 1,
+    Velocity = 2
+};
+
 namespace RS03Protocol
 {
 QString protocolName(RS03ProtocolType protocol);
@@ -37,6 +44,9 @@ VCI_CAN_OBJ makeMitSaveParametersFrame(int motorId);
 
 VCI_CAN_OBJ makePrivateStopFrame(int motorId, int hostId);
 VCI_CAN_OBJ makeMitStopFrame(int motorId);
+VCI_CAN_OBJ makeMitSetRunModeFrame(int motorId, RS03MitRunMode mode);
+VCI_CAN_OBJ makePrivateSetMechanicalZeroFrame(int motorId, int hostId);
+VCI_CAN_OBJ makeMitSetMechanicalZeroFrame(int motorId);
 VCI_CAN_OBJ makePrivateSwitchProtocolFrame(int motorId, int hostId, RS03ProtocolType target);
 VCI_CAN_OBJ makeMitSwitchProtocolFrame(int motorId, RS03ProtocolType target);
 

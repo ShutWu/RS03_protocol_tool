@@ -38,6 +38,7 @@ enum TableColumn
     ColumnDetection,
     ColumnPending,
     ColumnResult,
+    ColumnSetZero,
     ColumnParameters,
     ColumnUid,
     ColumnCount
@@ -98,7 +99,7 @@ MainWindow::~MainWindow()
 
 void MainWindow::buildUi()
 {
-    setWindowTitle(QStringLiteral("RS03 协议批量转换与双协议参数工具 v1.5"));
+    setWindowTitle(QStringLiteral("RS03 协议转换、单电机置零与双协议参数工具 v1.7"));
     resize(1440, 860);
 
     auto* central = new QWidget(this);
@@ -136,7 +137,7 @@ void MainWindow::buildUi()
     configLayout->addWidget(deviceLabel_);
     root->addWidget(configGroup);
 
-    auto* operationGroup = new QGroupBox(QStringLiteral("扫描、协议转换与参数访问"), central);
+    auto* operationGroup = new QGroupBox(QStringLiteral("扫描、协议转换、单电机置零与参数访问"), central);
     auto* operationLayout = new QVBoxLayout(operationGroup);
 
     auto* operationButtons = new QHBoxLayout;
@@ -154,12 +155,12 @@ void MainWindow::buildUi()
     operationLayout->addLayout(operationButtons);
 
     safetyCheckBox_ = new QCheckBox(
-        QStringLiteral("我已确认机器人处于安全状态，电机已卸载或机构已可靠支撑，并允许程序发送停止帧和协议写入帧。"),
+        QStringLiteral("我已确认机器人处于安全状态，电机已卸载或机构已可靠支撑，并允许程序发送停止帧、机械置零帧和协议或参数写入帧。"),
         operationGroup);
     operationLayout->addWidget(safetyCheckBox_);
 
     auto* safetyNotice = new QLabel(
-        QStringLiteral("协议切换写入成功后必须将电机电源完全断电再重新上电。每个电机行末的“参数表”按钮打开公开的0x70xx单参数窗口。参数读写前也会发送停止帧。"),
+        QStringLiteral("协议切换写入成功后必须将电机电源完全断电再重新上电。每行的“设当前零位”只作用于该行电机。MIT 置零复用 robot_main 的实机验证顺序，并保留模式切换前后的重复失能步骤。参数读写前也会发送停止帧。"),
         operationGroup);
     safetyNotice->setWordWrap(true);
     operationLayout->addWidget(safetyNotice);
@@ -175,6 +176,7 @@ void MainWindow::buildUi()
         QStringLiteral("判定方式"),
         QStringLiteral("待重启状态"),
         QStringLiteral("最近结果"),
+        QStringLiteral("机械零位"),
         QStringLiteral("参数表"),
         QStringLiteral("MCU UID")});
     motorTable_->verticalHeader()->setVisible(false);
@@ -308,6 +310,14 @@ void MainWindow::populateRowsFromConfig()
         motorTable_->setItem(row, ColumnResult, MakeReadOnlyItem());
         motorTable_->setItem(row, ColumnUid, MakeReadOnlyItem());
 
+        auto* zeroButton = new QPushButton(QStringLiteral("设当前零位"), motorTable_);
+        zeroButton->setProperty("motorId", id);
+        connect(zeroButton, &QPushButton::clicked, this, [this, zeroButton]
+        {
+            setMotorMechanicalZero(zeroButton->property("motorId").toInt());
+        });
+        motorTable_->setCellWidget(row, ColumnSetZero, zeroButton);
+
         auto* parameterButton = new QPushButton(QStringLiteral("参数表"), motorTable_);
         parameterButton->setProperty("motorId", id);
         connect(parameterButton, &QPushButton::clicked, this, [this, parameterButton]
@@ -409,6 +419,43 @@ void MainWindow::convertToMit()
 void MainWindow::convertToPrivate()
 {
     startConversion(static_cast<int>(RS03ProtocolType::Private), QStringLiteral("私有协议"));
+}
+
+void MainWindow::setMotorMechanicalZero(const int motorId)
+{
+    if (motorId < 1 || motorId > 18)
+    {
+        return;
+    }
+    if (!safetyCheckBox_->isChecked())
+    {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("安全确认未完成"),
+            QStringLiteral("请先勾选安全确认。设置机械零位前必须卸载电机或可靠支撑机器人机构。"));
+        return;
+    }
+
+    const QMessageBox::StandardButton result = QMessageBox::warning(
+        this,
+        QStringLiteral("确认设置单个电机机械零位"),
+        QStringLiteral(
+            "将只操作电机 ID %1，并把它的当前位置永久写为机械零位。\n\n"
+            "程序会自动识别当前协议。MIT 协议将按 robot_main 的实际内部顺序执行：首次失能、切到 MIT 运控、再次失能、写入零位、切回位控前失能、切回伺服位控、最终失能。该流程不读写 0x7005，也不等待指令15参数回显。\n\n"
+            "请确认电机已经卸载，或机器人机构已可靠支撑。是否继续？")
+            .arg(motorId),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (result != QMessageBox::Yes)
+    {
+        return;
+    }
+
+    QMetaObject::invokeMethod(
+        worker_,
+        "setMotorMechanicalZero",
+        Qt::QueuedConnection,
+        Q_ARG(int, motorId));
 }
 
 void MainWindow::openParameterWindow(const int motorId)
@@ -608,9 +655,13 @@ void MainWindow::updateControls()
 
     for (int row = 0; row < motorTable_->rowCount(); ++row)
     {
-        if (auto* button = qobject_cast<QPushButton*>(motorTable_->cellWidget(row, ColumnParameters)))
+        if (auto* zeroButton = qobject_cast<QPushButton*>(motorTable_->cellWidget(row, ColumnSetZero)))
         {
-            button->setEnabled(!busy_ && canOpen_);
+            zeroButton->setEnabled(!busy_ && canOpen_ && safetyCheckBox_->isChecked());
+        }
+        if (auto* parameterButton = qobject_cast<QPushButton*>(motorTable_->cellWidget(row, ColumnParameters)))
+        {
+            parameterButton->setEnabled(!busy_ && canOpen_);
         }
     }
     updateParameterWindows();

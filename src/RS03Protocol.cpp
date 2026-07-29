@@ -16,6 +16,23 @@ VCI_CAN_OBJ MakeBaseFrame(const bool extended, const uint32_t id)
     return frame;
 }
 
+VCI_CAN_OBJ MakeMitSpecialFrame(
+    const int motorId,
+    const uint8_t commandValue,
+    const uint8_t commandCode)
+{
+    VCI_CAN_OBJ frame = MakeBaseFrame(
+        false,
+        static_cast<uint32_t>(motorId) & 0x7FFu);
+    for (int i = 0; i < 6; ++i)
+    {
+        frame.Data[i] = 0xFF;
+    }
+    frame.Data[6] = commandValue;
+    frame.Data[7] = commandCode;
+    return frame;
+}
+
 bool IsValidTarget(const RS03ProtocolType target)
 {
     return target == RS03ProtocolType::Private ||
@@ -170,13 +187,31 @@ VCI_CAN_OBJ RS03Protocol::makePrivateStopFrame(const int motorId, const int host
 
 VCI_CAN_OBJ RS03Protocol::makeMitStopFrame(const int motorId)
 {
-    VCI_CAN_OBJ frame = MakeBaseFrame(false, static_cast<uint32_t>(motorId) & 0x7FFu);
-    for (int i = 0; i < 7; ++i)
-    {
-        frame.Data[i] = 0xFF;
-    }
-    frame.Data[7] = 0xFD;
+    return MakeMitSpecialFrame(motorId, 0xFF, 0xFD);
+}
+
+VCI_CAN_OBJ RS03Protocol::makeMitSetRunModeFrame(
+    const int motorId,
+    const RS03MitRunMode mode)
+{
+    return MakeMitSpecialFrame(
+        motorId,
+        static_cast<uint8_t>(mode),
+        0xFC);
+}
+
+VCI_CAN_OBJ RS03Protocol::makePrivateSetMechanicalZeroFrame(
+    const int motorId,
+    const int hostId)
+{
+    VCI_CAN_OBJ frame = MakeBaseFrame(true, MakePrivateExtendedId(0x06, motorId, hostId));
+    frame.Data[0] = 0x01;
     return frame;
+}
+
+VCI_CAN_OBJ RS03Protocol::makeMitSetMechanicalZeroFrame(const int motorId)
+{
+    return MakeMitSpecialFrame(motorId, 0xFF, 0xFE);
 }
 
 VCI_CAN_OBJ RS03Protocol::makePrivateSwitchProtocolFrame(
