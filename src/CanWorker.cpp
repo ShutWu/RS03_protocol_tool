@@ -1197,6 +1197,95 @@ bool CanWorker::stopMotorForParameterAccess(
     return false;
 }
 
+bool CanWorker::enterMitParameterWriteMode(
+    const MotorProtocolStatus& status,
+    QString* error)
+{
+    if (status.activeProtocol != RS03ProtocolType::Mit)
+    {
+        return true;
+    }
+
+    const int motorId = status.motorId;
+    const VCI_CAN_OBJ modeFrame = RS03Protocol::makeMitSetRunModeFrame(
+        motorId, RS03MitRunMode::Mit);
+    if (!transmitWithLog(
+            status.logicalChannel,
+            modeFrame,
+            QStringLiteral("电机 %1 MIT 参数写入：临时切换到运控模式").arg(motorId)))
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("切换到 MIT 运控模式的特殊帧发送失败。");
+        }
+        return false;
+    }
+    QThread::msleep(10);
+
+    QString stopError;
+    if (!stopMotorForParameterAccess(status, &stopError))
+    {
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("切到 MIT 运控模式后再次失能失败：%1").arg(stopError);
+        }
+        return false;
+    }
+    emit logMessage(QStringLiteral("电机 %1 已临时进入 MIT 运控模式并保持失能，可执行指令15写参数。")
+                        .arg(motorId));
+    return true;
+}
+
+bool CanWorker::restoreMitServoPositionMode(
+    const MotorProtocolStatus& status,
+    QString* error)
+{
+    if (status.activeProtocol != RS03ProtocolType::Mit)
+    {
+        return true;
+    }
+
+    const int motorId = status.motorId;
+    QString stopError;
+    bool ok = stopMotorForParameterAccess(status, &stopError);
+    if (!ok)
+    {
+        emit logMessage(QStringLiteral("警告：电机 %1 切回伺服位控前失能确认失败：%2")
+                            .arg(motorId).arg(stopError));
+    }
+
+    const VCI_CAN_OBJ positionFrame = RS03Protocol::makeMitSetRunModeFrame(
+        motorId, RS03MitRunMode::Position);
+    if (!transmitWithLog(
+            status.logicalChannel,
+            positionFrame,
+            QStringLiteral("电机 %1 MIT 参数写入：恢复伺服位置模式").arg(motorId)))
+    {
+        ok = false;
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("恢复伺服位置模式的特殊帧发送失败；请保持电机失能并人工检查。");
+        }
+    }
+    QThread::msleep(10);
+
+    QString finalStopError;
+    if (!stopMotorForParameterAccess(status, &finalStopError))
+    {
+        ok = false;
+        if (error != nullptr)
+        {
+            *error = QStringLiteral("恢复伺服位置模式后最终失能确认失败：%1").arg(finalStopError);
+        }
+    }
+    if (ok)
+    {
+        emit logMessage(QStringLiteral("电机 %1 已恢复伺服位置模式并保持失能。")
+                            .arg(motorId));
+    }
+    return ok;
+}
+
 bool CanWorker::readSingleParameter(
     const MotorProtocolStatus& status,
     const RS03ParameterDefinition& definition,
@@ -1556,6 +1645,55 @@ bool CanWorker::verifyParameterPayload(
     return true;
 }
 
+bool CanWorker::writeParameterAndVerify(
+    const MotorProtocolStatus& status,
+    const RS03ParameterDefinition& definition,
+    const QByteArray& payload,
+    QString* verifiedValue,
+    bool* acknowledged,
+    QString* error)
+{
+    QString writeError;
+    const bool ack = writeSingleParameter(status, definition, payload, &writeError);
+    if (acknowledged != nullptr)
+    {
+        *acknowledged = ack;
+    }
+
+    if (!definition.readable())
+    {
+        if (!ack && error != nullptr)
+        {
+            *error = writeError;
+        }
+        return ack;
+    }
+
+    QThread::msleep(static_cast<unsigned long>(
+        std::max(20, config_.parameterTransaction.retryGapMs)));
+    QString verifyError;
+    if (verifyParameterPayload(
+            status, definition, payload, verifiedValue, &verifyError))
+    {
+        if (!ack)
+        {
+            emit logMessage(
+                QStringLiteral("电机 %1 参数 %2 未收到写入应答，但指令14回读与目标原始字节一致，按写入成功处理。")
+                    .arg(status.motorId)
+                    .arg(RS03Parameter::indexText(definition.index)));
+        }
+        return true;
+    }
+
+    if (error != nullptr)
+    {
+        *error = ack
+            ? QStringLiteral("写入应答已收到，但%1").arg(verifyError)
+            : QStringLiteral("%1；随后%2").arg(writeError, verifyError);
+    }
+    return false;
+}
+
 bool CanWorker::saveParametersInternal(
     const MotorProtocolStatus& status,
     QString* uid,
@@ -1862,81 +2000,378 @@ void CanWorker::writeMotorParameter(
             .arg(RS03Parameter::indexText(definition->index))
             .arg(definition->name));
 
-    QString writeError;
-    if (!writeSingleParameter(status, *definition, payload, &writeError))
-    {
-        emit parameterWriteResult(motorId, parameterIndex, false, QString(), writeError);
-        emit parameterSessionFinished(motorId, writeError);
-        emit logMessage(QStringLiteral("电机 %1 参数写入失败：%2").arg(motorId).arg(writeError));
-        setBusy(false);
-        return;
-    }
-
     QString verifiedValue = normalized;
-    QString verifyError;
-    bool verified = true;
+    QByteArray currentPayload;
+    bool alreadyMatches = false;
     if (definition->readable())
     {
-        QThread::msleep(static_cast<unsigned long>(std::max(20, config_.parameterTransaction.retryGapMs)));
-        verified = verifyParameterPayload(
-            status,
-            *definition,
-            payload,
-            &verifiedValue,
-            &verifyError);
+        QString currentValue;
+        QString rawHex;
+        QString readError;
+        if (readSingleParameter(
+                status, *definition, &currentValue, &rawHex, &currentPayload, &readError))
+        {
+            const int size = RS03Parameter::payloadSize(definition->type);
+            alreadyMatches = currentPayload.left(size) == payload.left(size);
+            verifiedValue = currentValue;
+        }
     }
 
-    if (!verified)
+    bool ok = true;
+    bool acknowledged = false;
+    QString failure;
+    bool mitWriteModeRequested = false;
+    if (!alreadyMatches)
     {
-        const QString message = QStringLiteral("写入帧已应答，但验证失败。%1").arg(verifyError);
-        emit parameterWriteResult(motorId, parameterIndex, false, verifiedValue, message);
-        emit parameterSessionFinished(motorId, message);
-        emit logMessage(QStringLiteral("电机 %1 参数 %2：%3")
+        if (status.activeProtocol == RS03ProtocolType::Mit)
+        {
+            mitWriteModeRequested = true;
+            ok = enterMitParameterWriteMode(status, &failure);
+        }
+        if (ok)
+        {
+            ok = writeParameterAndVerify(
+                status, *definition, payload, &verifiedValue, &acknowledged, &failure);
+        }
+    }
+    else
+    {
+        emit logMessage(QStringLiteral("电机 %1 参数 %2 当前值已与目标原始字节一致，跳过写入。")
                             .arg(motorId)
-                            .arg(RS03Parameter::indexText(definition->index))
-                            .arg(message));
-        setBusy(false);
-        return;
+                            .arg(RS03Parameter::indexText(definition->index)));
     }
 
     QString saveMessage;
-    if (saveAfterWrite)
+    if (ok && saveAfterWrite)
     {
         QString uid;
         QString saveError;
         if (!saveParametersInternal(status, &uid, &saveError))
         {
-            const QString message = definition->readable()
-                ? QStringLiteral("参数已写入并回读验证，但保存失败：%1").arg(saveError)
-                : QStringLiteral("参数写入已应答，但保存失败：%1").arg(saveError);
-            emit parameterWriteResult(motorId, parameterIndex, false, verifiedValue, message);
-            emit parameterSessionFinished(motorId, message);
-            emit logMessage(QStringLiteral("电机 %1：%2").arg(motorId).arg(message));
-            setBusy(false);
-            return;
+            ok = false;
+            failure = QStringLiteral("参数已验证，但保存失败：%1").arg(saveError);
         }
-        saveMessage = QStringLiteral("，并已收到保存命令应答");
+        else
+        {
+            saveMessage = QStringLiteral("，并已收到保存命令应答");
+        }
+    }
+
+    if (mitWriteModeRequested)
+    {
+        QString restoreError;
+        if (!restoreMitServoPositionMode(status, &restoreError))
+        {
+            ok = false;
+            failure = failure.isEmpty()
+                ? restoreError
+                : QStringLiteral("%1；%2").arg(failure, restoreError);
+        }
     }
 
     QString message;
-    if (definition->readable())
+    if (!ok)
     {
-        message = QStringLiteral("写入并回读验证成功%1。")
+        message = QStringLiteral("参数写入失败：%1").arg(failure);
+    }
+    else if (alreadyMatches)
+    {
+        message = QStringLiteral("当前值已经与目标值一致，未重复写入%1。")
+                      .arg(saveMessage);
+    }
+    else if (definition->readable())
+    {
+        message = QStringLiteral("写入并回读验证成功%1%2。")
+                      .arg(acknowledged ? QString() : QStringLiteral("（未收到指令15回显，以指令14回读为准）"))
                       .arg(saveMessage);
     }
     else
     {
-        message = QStringLiteral("写入命令已收到应答%1。该参数在手册中标记为仅写，无法通过单参数读取回读验证。")
+        message = QStringLiteral("写入命令已收到应答%1。该参数在手册中标记为仅写，无法回读验证。")
                       .arg(saveMessage);
     }
 
-    emit parameterWriteResult(motorId, parameterIndex, true, verifiedValue, message);
+    emit parameterWriteResult(motorId, parameterIndex, ok, verifiedValue, message);
     emit parameterSessionFinished(motorId, message);
     emit logMessage(QStringLiteral("电机 %1 参数 %2 %3：%4")
                         .arg(motorId)
                         .arg(RS03Parameter::indexText(definition->index))
                         .arg(definition->name)
                         .arg(message));
+    setBusy(false);
+}
+
+void CanWorker::writeBatchLoopGains(
+    const QString& commaSeparatedMotorIds,
+    const QString& currentKp,
+    const QString& locationKp,
+    const QString& speedKp,
+    const QString& speedKi,
+    const bool saveAfterWrite)
+{
+    if (busy_)
+    {
+        emit batchGainFinished(QStringLiteral("当前已有 CAN 操作正在执行。"), commaSeparatedMotorIds);
+        return;
+    }
+
+    const QList<int> motorIds = parseMotorIds(commaSeparatedMotorIds);
+    const RS03ParameterDefinition* currentDefinition = RS03Parameter::find(0x7010);
+    const RS03ParameterDefinition* locationDefinition = RS03Parameter::find(0x701E);
+    const RS03ParameterDefinition* speedDefinition = RS03Parameter::find(0x701F);
+    const RS03ParameterDefinition* speedKiDefinition = RS03Parameter::find(0x7020);
+    QByteArray currentPayload;
+    QByteArray locationPayload;
+    QByteArray speedPayload;
+    QByteArray speedKiPayload;
+    QString normalizedCurrent;
+    QString normalizedLocation;
+    QString normalizedSpeed;
+    QString normalizedSpeedKi;
+    QString encodeError;
+    if (motorIds.isEmpty() || currentDefinition == nullptr ||
+        locationDefinition == nullptr || speedDefinition == nullptr ||
+        speedKiDefinition == nullptr)
+    {
+        emit batchGainFinished(QStringLiteral("没有有效的电机 ID 或环路增益参数定义。"), commaSeparatedMotorIds);
+        return;
+    }
+    if (!RS03Parameter::encodeValue(
+            *currentDefinition, currentKp, &currentPayload, &normalizedCurrent, &encodeError) ||
+        !RS03Parameter::encodeValue(
+            *locationDefinition, locationKp, &locationPayload, &normalizedLocation, &encodeError) ||
+        !RS03Parameter::encodeValue(
+            *speedDefinition, speedKp, &speedPayload, &normalizedSpeed, &encodeError) ||
+        !RS03Parameter::encodeValue(
+            *speedKiDefinition, speedKi, &speedKiPayload, &normalizedSpeedKi, &encodeError))
+    {
+        emit batchGainFinished(QStringLiteral("环路增益输入无效：%1").arg(encodeError), commaSeparatedMotorIds);
+        return;
+    }
+
+    setBusy(true);
+    int successCount = 0;
+    QStringList failedIds;
+
+    for (int position = 0; position < motorIds.size(); ++position)
+    {
+        const int motorId = motorIds.at(position);
+        emit progressChanged(
+            position,
+            motorIds.size(),
+            QStringLiteral("批量设置环路增益：电机 %1（%2/%3）")
+                .arg(motorId)
+                .arg(position + 1)
+                .arg(motorIds.size()));
+
+        MotorProtocolStatus status;
+        QString error;
+        if (!prepareParameterSession(motorId, &status, &error))
+        {
+            failedIds.push_back(QString::number(motorId));
+            emit batchGainMotorResult(motorId, false, error);
+            emit logMessage(QStringLiteral("批量环路增益：%1").arg(error));
+            continue;
+        }
+
+        QString originalCurrentValue;
+        QString originalLocationValue;
+        QString originalSpeedValue;
+        QString originalSpeedKiValue;
+        QString rawHex;
+        QByteArray originalCurrentPayload;
+        QByteArray originalLocationPayload;
+        QByteArray originalSpeedPayload;
+        QByteArray originalSpeedKiPayload;
+        if (!readSingleParameter(
+                status, *currentDefinition, &originalCurrentValue, &rawHex,
+                &originalCurrentPayload, &error) ||
+            !readSingleParameter(
+                status, *locationDefinition, &originalLocationValue, &rawHex,
+                &originalLocationPayload, &error) ||
+            !readSingleParameter(
+                status, *speedDefinition, &originalSpeedValue, &rawHex,
+                &originalSpeedPayload, &error) ||
+            !readSingleParameter(
+                status, *speedKiDefinition, &originalSpeedKiValue, &rawHex,
+                &originalSpeedKiPayload, &error))
+        {
+            const QString message = QStringLiteral("读取执行前四项环路增益原值失败：%1；未写入。").arg(error);
+            failedIds.push_back(QString::number(motorId));
+            emit batchGainMotorResult(motorId, false, message);
+            emit logMessage(QStringLiteral("电机 %1：%2").arg(motorId).arg(message));
+            continue;
+        }
+
+        const int currentSize = RS03Parameter::payloadSize(currentDefinition->type);
+        const int locationSize = RS03Parameter::payloadSize(locationDefinition->type);
+        const int speedSize = RS03Parameter::payloadSize(speedDefinition->type);
+        const int speedKiSize = RS03Parameter::payloadSize(speedKiDefinition->type);
+        const bool currentNeedsWrite =
+            originalCurrentPayload.left(currentSize) != currentPayload.left(currentSize);
+        const bool locationNeedsWrite =
+            originalLocationPayload.left(locationSize) != locationPayload.left(locationSize);
+        const bool speedNeedsWrite =
+            originalSpeedPayload.left(speedSize) != speedPayload.left(speedSize);
+        const bool speedKiNeedsWrite =
+            originalSpeedKiPayload.left(speedKiSize) != speedKiPayload.left(speedKiSize);
+
+        if (!currentNeedsWrite && !locationNeedsWrite &&
+            !speedNeedsWrite && !speedKiNeedsWrite)
+        {
+            bool saveOk = true;
+            if (saveAfterWrite)
+            {
+                QString uid;
+                saveOk = saveParametersInternal(status, &uid, &error);
+            }
+            const QString message = saveOk
+                ? QStringLiteral("四项环路增益已与目标值一致，跳过写入%1。")
+                      .arg(saveAfterWrite ? QStringLiteral("并已收到保存应答") : QString())
+                : QStringLiteral("四项环路增益已与目标值一致，但保存失败：%1").arg(error);
+            if (saveOk)
+            {
+                ++successCount;
+            }
+            else
+            {
+                failedIds.push_back(QString::number(motorId));
+            }
+            emit batchGainMotorResult(motorId, saveOk, message);
+            emit logMessage(QStringLiteral("电机 %1：%2").arg(motorId).arg(message));
+            continue;
+        }
+
+        bool modeRequested = false;
+        bool transactionOk = true;
+        bool writeFailed = false;
+        QString failure;
+        if (status.activeProtocol == RS03ProtocolType::Mit)
+        {
+            modeRequested = true;
+            transactionOk = enterMitParameterWriteMode(status, &failure);
+            writeFailed = !transactionOk;
+        }
+
+        QString verifiedValue;
+        bool acknowledged = false;
+        if (transactionOk && currentNeedsWrite)
+        {
+            transactionOk = writeParameterAndVerify(
+                status, *currentDefinition, currentPayload,
+                &verifiedValue, &acknowledged, &failure);
+            writeFailed = !transactionOk;
+        }
+        if (transactionOk && locationNeedsWrite)
+        {
+            transactionOk = writeParameterAndVerify(
+                status, *locationDefinition, locationPayload,
+                &verifiedValue, &acknowledged, &failure);
+            writeFailed = !transactionOk;
+        }
+        if (transactionOk && speedNeedsWrite)
+        {
+            transactionOk = writeParameterAndVerify(
+                status, *speedDefinition, speedPayload,
+                &verifiedValue, &acknowledged, &failure);
+            writeFailed = !transactionOk;
+        }
+        if (transactionOk && speedKiNeedsWrite)
+        {
+            transactionOk = writeParameterAndVerify(
+                status, *speedKiDefinition, speedKiPayload,
+                &verifiedValue, &acknowledged, &failure);
+            writeFailed = !transactionOk;
+        }
+
+        QString rollbackMessage;
+        if (writeFailed)
+        {
+            auto ensureOriginal = [&](const RS03ParameterDefinition& definition,
+                                      const QByteArray& originalPayload) -> bool
+            {
+                QString restoreError;
+                if (verifyParameterPayload(
+                        status, definition, originalPayload, nullptr, &restoreError))
+                {
+                    return true;
+                }
+                bool restoreAck = false;
+                return writeParameterAndVerify(
+                    status, definition, originalPayload,
+                    nullptr, &restoreAck, &restoreError);
+            };
+            const bool currentRestored = !currentNeedsWrite ||
+                ensureOriginal(*currentDefinition, originalCurrentPayload);
+            const bool locationRestored = !locationNeedsWrite ||
+                ensureOriginal(*locationDefinition, originalLocationPayload);
+            const bool speedRestored = !speedNeedsWrite ||
+                ensureOriginal(*speedDefinition, originalSpeedPayload);
+            const bool speedKiRestored = !speedKiNeedsWrite ||
+                ensureOriginal(*speedKiDefinition, originalSpeedKiPayload);
+            rollbackMessage = currentRestored && locationRestored &&
+                    speedRestored && speedKiRestored
+                ? QStringLiteral("已确认四项参数恢复为执行前原值，未保存。")
+                : QStringLiteral("未能完整恢复执行前原值，未保存，请人工检查。");
+        }
+
+        if (transactionOk && saveAfterWrite)
+        {
+            QString uid;
+            if (!saveParametersInternal(status, &uid, &error))
+            {
+                transactionOk = false;
+                failure = QStringLiteral(
+                    "四项环路增益已回读一致，但保存失败：%1。当前 RAM 值已改变，请人工检查。")
+                              .arg(error);
+            }
+        }
+
+        if (modeRequested)
+        {
+            QString restoreModeError;
+            if (!restoreMitServoPositionMode(status, &restoreModeError))
+            {
+                transactionOk = false;
+                failure = failure.isEmpty()
+                    ? restoreModeError
+                    : QStringLiteral("%1；%2").arg(failure, restoreModeError);
+            }
+        }
+
+        QString message;
+        if (transactionOk)
+        {
+            message = QStringLiteral("cur_kp=%1，loc_kp=%2，spd_kp=%3，spd_ki=%4，回读验证成功%5。")
+                          .arg(normalizedCurrent, normalizedLocation, normalizedSpeed, normalizedSpeedKi,
+                               saveAfterWrite ? QStringLiteral("并已收到保存应答")
+                                              : QStringLiteral("，未发送保存命令"));
+            ++successCount;
+        }
+        else
+        {
+            message = QStringLiteral("批量写入失败：%1%2")
+                          .arg(failure,
+                               rollbackMessage.isEmpty()
+                                   ? QString()
+                                   : QStringLiteral("；%1").arg(rollbackMessage));
+            failedIds.push_back(QString::number(motorId));
+        }
+        emit batchGainMotorResult(motorId, transactionOk, message);
+        emit logMessage(QStringLiteral("电机 %1：%2").arg(motorId).arg(message));
+    }
+
+    emit progressChanged(motorIds.size(), motorIds.size(), QStringLiteral("批量环路增益设置完成"));
+    const QString summary = QStringLiteral("批量环路增益设置完成：成功 %1，失败 %2，共 %3 台。%4")
+                                .arg(successCount)
+                                .arg(failedIds.size())
+                                .arg(motorIds.size())
+                                .arg(failedIds.isEmpty()
+                                         ? QString()
+                                         : QStringLiteral("失败电机 ID：[%1]。").arg(failedIds.join(QLatin1Char(','))));
+    emit logMessage(summary);
+    emit batchGainFinished(summary, failedIds.join(QLatin1Char(',')));
+    emit operationFinished(summary);
     setBusy(false);
 }
 

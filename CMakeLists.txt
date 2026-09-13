@@ -36,6 +36,8 @@ add_executable(rs03_protocol_tool
   src/RS03Parameter.cpp
   src/ParameterWindow.h
   src/ParameterWindow.cpp
+  src/BatchGainWindow.h
+  src/BatchGainWindow.cpp
   src/CanWorker.h
   src/CanWorker.cpp
 )

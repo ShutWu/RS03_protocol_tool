@@ -6,6 +6,7 @@
 #include <QThread>
 
 class CanWorker;
+class BatchGainWindow;
 class ParameterWindow;
 class QCheckBox;
 class QLabel;
@@ -33,6 +34,7 @@ private slots:
     void setMotorMechanicalZero(int motorId);
     void exportCsv();
     void openParameterWindow(int motorId);
+    void openBatchGainWindow();
 
     void onConfigLoaded(bool ok, const QString& message);
     void onConnectionChanged(bool open, const QString& message);
@@ -71,6 +73,7 @@ private:
     QThread workerThread_;
     CanWorker* worker_ = nullptr;
     QHash<int, QPointer<ParameterWindow>> parameterWindows_;
+    QPointer<BatchGainWindow> batchGainWindow_;
 
     QLineEdit* configPathEdit_ = nullptr;
     QPushButton* browseButton_ = nullptr;
@@ -82,6 +85,7 @@ private:
     QPushButton* selectAllButton_ = nullptr;
     QPushButton* toMitButton_ = nullptr;
     QPushButton* toPrivateButton_ = nullptr;
+    QPushButton* batchGainButton_ = nullptr;
     QPushButton* exportButton_ = nullptr;
     QCheckBox* safetyCheckBox_ = nullptr;
     QLabel* connectionLabel_ = nullptr;

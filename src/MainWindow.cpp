@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 
+#include "BatchGainWindow.h"
 #include "CanConfig.h"
 #include "CanWorker.h"
 #include "ParameterWindow.h"
@@ -145,11 +146,13 @@ void MainWindow::buildUi()
     selectAllButton_ = new QPushButton(QStringLiteral("全选"), operationGroup);
     toMitButton_ = new QPushButton(QStringLiteral("选中项转为 MIT"), operationGroup);
     toPrivateButton_ = new QPushButton(QStringLiteral("选中项转为私有协议"), operationGroup);
+    batchGainButton_ = new QPushButton(QStringLiteral("批量设置环路增益"), operationGroup);
     exportButton_ = new QPushButton(QStringLiteral("导出 CSV"), operationGroup);
     operationButtons->addWidget(scanButton_);
     operationButtons->addWidget(selectAllButton_);
     operationButtons->addWidget(toMitButton_);
     operationButtons->addWidget(toPrivateButton_);
+    operationButtons->addWidget(batchGainButton_);
     operationButtons->addWidget(exportButton_);
     operationButtons->addStretch(1);
     operationLayout->addLayout(operationButtons);
@@ -229,6 +232,7 @@ void MainWindow::buildUi()
     connect(selectAllButton_, &QPushButton::clicked, this, &MainWindow::selectAllMotors);
     connect(toMitButton_, &QPushButton::clicked, this, &MainWindow::convertToMit);
     connect(toPrivateButton_, &QPushButton::clicked, this, &MainWindow::convertToPrivate);
+    connect(batchGainButton_, &QPushButton::clicked, this, &MainWindow::openBatchGainWindow);
     connect(exportButton_, &QPushButton::clicked, this, &MainWindow::exportCsv);
     connect(safetyCheckBox_, &QCheckBox::toggled, this, [this]
     {
@@ -535,6 +539,63 @@ void MainWindow::openParameterWindow(const int motorId)
     window->show();
 }
 
+void MainWindow::openBatchGainWindow()
+{
+    if (!batchGainWindow_.isNull())
+    {
+        batchGainWindow_->show();
+        batchGainWindow_->raise();
+        batchGainWindow_->activateWindow();
+        return;
+    }
+
+    QList<int> onlineIds;
+    for (int row = 0; row < motorTable_->rowCount(); ++row)
+    {
+        const QTableWidgetItem* online = motorTable_->item(row, ColumnOnline);
+        const QTableWidgetItem* id = motorTable_->item(row, ColumnId);
+        if (online != nullptr && id != nullptr && online->text() == QStringLiteral("在线"))
+        {
+            onlineIds.push_back(id->text().toInt());
+        }
+    }
+    if (onlineIds.isEmpty())
+    {
+        QMessageBox::information(
+            this,
+            QStringLiteral("没有在线电机"),
+            QStringLiteral("请先打开 CAN 并扫描电机，再执行批量环路增益设置。"));
+        return;
+    }
+
+    auto* window = new BatchGainWindow(onlineIds, this);
+    batchGainWindow_ = window;
+    window->setExternalBusy(busy_);
+    connect(window, &BatchGainWindow::batchRequested, this,
+            [this](const QString& ids, const QString& curKp, const QString& locKp, const QString& spdKp, const QString& spdKi, const bool save)
+            {
+                QMetaObject::invokeMethod(
+                    worker_,
+                    "writeBatchLoopGains",
+                    Qt::QueuedConnection,
+                    Q_ARG(QString, ids),
+                    Q_ARG(QString, curKp),
+                    Q_ARG(QString, locKp),
+                    Q_ARG(QString, spdKp),
+                    Q_ARG(QString, spdKi),
+                    Q_ARG(bool, save));
+            });
+    connect(worker_, &CanWorker::batchGainMotorResult,
+            window, &BatchGainWindow::onMotorResult);
+    connect(worker_, &CanWorker::batchGainFinished,
+            window, &BatchGainWindow::onBatchFinished);
+    connect(window, &QObject::destroyed, this, [this]
+    {
+        batchGainWindow_.clear();
+    });
+    window->show();
+}
+
 void MainWindow::onConfigLoaded(const bool ok, const QString& message)
 {
     configReady_ = ok;
@@ -652,6 +713,12 @@ void MainWindow::updateControls()
     toMitButton_->setEnabled(!busy_ && canOpen_ && safetyCheckBox_->isChecked());
     toPrivateButton_->setEnabled(!busy_ && canOpen_ && safetyCheckBox_->isChecked());
     exportButton_->setEnabled(!busy_);
+    batchGainButton_->setEnabled(!busy_ && canOpen_);
+
+    if (!batchGainWindow_.isNull())
+    {
+        batchGainWindow_->setExternalBusy(busy_);
+    }
 
     for (int row = 0; row < motorTable_->rowCount(); ++row)
     {
