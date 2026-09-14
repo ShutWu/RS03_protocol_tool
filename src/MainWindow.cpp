@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 
 #include "BatchGainWindow.h"
+#include "BatchGainWindow.h"
 #include "CanConfig.h"
 #include "CanWorker.h"
 #include "ParameterWindow.h"
@@ -205,11 +206,13 @@ void MainWindow::buildUi()
     toMitButton_ = new QPushButton(QStringLiteral("选中项转为 MIT"), operationGroup);
     toPrivateButton_ = new QPushButton(QStringLiteral("选中项转为私有协议"), operationGroup);
     batchGainButton_ = new QPushButton(QStringLiteral("批量设置环路增益"), operationGroup);
+    batchGainButton_ = new QPushButton(QStringLiteral("批量设置环路增益"), operationGroup);
     exportButton_ = new QPushButton(QStringLiteral("导出 CSV"), operationGroup);
     operationButtons->addWidget(scanButton_);
     operationButtons->addWidget(selectAllButton_);
     operationButtons->addWidget(toMitButton_);
     operationButtons->addWidget(toPrivateButton_);
+    operationButtons->addWidget(batchGainButton_);
     operationButtons->addWidget(batchGainButton_);
     operationButtons->addWidget(exportButton_);
     operationButtons->addStretch(1);
@@ -294,6 +297,7 @@ void MainWindow::buildUi()
     connect(selectAllButton_, &QPushButton::clicked, this, &MainWindow::selectAllMotors);
     connect(toMitButton_, &QPushButton::clicked, this, &MainWindow::convertToMit);
     connect(toPrivateButton_, &QPushButton::clicked, this, &MainWindow::convertToPrivate);
+    connect(batchGainButton_, &QPushButton::clicked, this, &MainWindow::openBatchGainWindow);
     connect(batchGainButton_, &QPushButton::clicked, this, &MainWindow::openBatchGainWindow);
     connect(exportButton_, &QPushButton::clicked, this, &MainWindow::exportCsv);
     connect(safetyCheckBox_, &QCheckBox::toggled, this, [this]
