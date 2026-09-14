@@ -307,9 +307,9 @@ bool RS03Protocol::decodeMitReadParameterReply(
         return false;
     }
 
-    // RS03 的 MIT 参数读取请求使用 0x300 + motorId。
-    // 实机固件 0.3.1.41 的应答会发往主机 CAN ID，例如默认主机 ID 0xFD。
-    // 部分说明书版本把应答画成 0x300 + motorId，因此同时兼容两种形式。
+    // RS03/RS04 的 MIT 参数读取请求均使用 0x300 + motorId。
+    // 已有 RS03 实机固件的应答会发往主机 CAN ID，例如默认主机 ID 0xFD。
+    // 两型号说明书均给出模式3参数应答格式，因此同时兼容主机ID和0x300+motorId两种形式。
     const uint32_t manualReplyId =
         (0x03u << 8) | (static_cast<uint32_t>(motorId) & 0xFFu);
     const uint32_t hostReplyId = static_cast<uint32_t>(hostId) & 0x7FFu;

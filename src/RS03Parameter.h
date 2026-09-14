@@ -5,6 +5,7 @@
 #include <QVector>
 #include <cstdint>
 
+#include "MotorModel.h"
 #include "controlcan.h"
 
 enum class RS03ParameterType
@@ -40,6 +41,10 @@ struct RS03ParameterDefinition
 
 namespace RS03Parameter
 {
+const QVector<RS03ParameterDefinition>& all(MotorModel model);
+const RS03ParameterDefinition* find(MotorModel model, uint16_t index);
+
+// 兼容旧调用。未提供型号时按 RS03 参数表处理。
 const QVector<RS03ParameterDefinition>& all();
 const RS03ParameterDefinition* find(uint16_t index);
 

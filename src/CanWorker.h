@@ -16,6 +16,7 @@ struct MotorProtocolStatus
 {
     int motorId = -1;
     int logicalChannel = -1;
+    MotorModel motorModel = MotorModel::Unknown;
     bool online = false;
     RS03ProtocolType activeProtocol = RS03ProtocolType::Unknown;
     int storedProtocol = -1;
@@ -34,7 +35,7 @@ public:
     ~CanWorker() override;
 
 public slots:
-    void loadConfig(const QString& path);
+    void loadConfig(const QString& toolConfigPath, const QString& robotYamlPath);
     void enumerateDevices();
     void openCan();
     void closeCan();
@@ -45,6 +46,13 @@ public slots:
     void readMotorParameters(int motorId, const QString& commaSeparatedIndexes);
     void writeMotorParameter(int motorId, int parameterIndex, const QString& valueText, bool saveAfterWrite);
     void saveMotorParameters(int motorId);
+    void writeBatchLoopGains(
+        const QString& commaSeparatedMotorIds,
+        const QString& currentKp,
+        const QString& locationKp,
+        const QString& speedKp,
+        const QString& speedKi,
+        bool saveAfterWrite);
 
 signals:
     void configLoaded(bool ok, const QString& message);
@@ -84,6 +92,8 @@ signals:
         const QString& value,
         const QString& message);
     void parameterSessionFinished(int motorId, const QString& message);
+    void batchGainMotorResult(int motorId, bool ok, const QString& message);
+    void batchGainFinished(const QString& summary, const QString& failedMotorIds);
 
 private:
     MotorProtocolStatus probeMotor(int motorId, bool allowMitStopFallback);
@@ -115,6 +125,8 @@ private:
     QList<uint16_t> parseParameterIndexes(const QString& text) const;
     bool prepareParameterSession(int motorId, MotorProtocolStatus* status, QString* error);
     bool stopMotorForParameterAccess(const MotorProtocolStatus& status, QString* error);
+    bool enterMitParameterWriteMode(const MotorProtocolStatus& status, QString* error);
+    bool restoreMitServoPositionMode(const MotorProtocolStatus& status, QString* error);
     bool readSingleParameter(
         const MotorProtocolStatus& status,
         const RS03ParameterDefinition& definition,
@@ -126,6 +138,13 @@ private:
         const MotorProtocolStatus& status,
         const RS03ParameterDefinition& definition,
         const QByteArray& payload,
+        QString* error);
+    bool writeParameterAndVerify(
+        const MotorProtocolStatus& status,
+        const RS03ParameterDefinition& definition,
+        const QByteArray& payload,
+        QString* verifiedValue,
+        bool* acknowledged,
         QString* error);
     bool saveParametersInternal(
         const MotorProtocolStatus& status,
@@ -139,7 +158,8 @@ private:
         QString* error);
 
     CanConfig config_;
-    QString configPath_;
+    QString toolConfigPath_;
+    QString robotConfigPath_;
     bool configReady_ = false;
     bool busy_ = false;
     CanAdapter adapter_;

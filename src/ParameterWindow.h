@@ -4,6 +4,8 @@
 #include <QList>
 #include <QString>
 
+#include "MotorModel.h"
+
 class QCheckBox;
 class QLabel;
 class QLineEdit;
@@ -16,7 +18,7 @@ class ParameterWindow : public QDialog
     Q_OBJECT
 
 public:
-    explicit ParameterWindow(int motorId, QWidget* parent = nullptr);
+    explicit ParameterWindow(int motorId, MotorModel motorModel, QWidget* parent = nullptr);
 
     int motorId() const;
     void setCanAvailable(bool available);
@@ -68,6 +70,7 @@ private:
     static QString csvEscape(const QString& text);
 
     int motorId_ = -1;
+    MotorModel motorModel_ = MotorModel::Unknown;
     bool canAvailable_ = false;
     bool externalBusy_ = false;
     bool sessionBusy_ = false;

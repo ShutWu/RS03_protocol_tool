@@ -59,9 +59,10 @@ QTableWidgetItem* EditableValueItem(const bool writable)
 }
 }
 
-ParameterWindow::ParameterWindow(const int motorId, QWidget* parent)
+ParameterWindow::ParameterWindow(const int motorId, const MotorModel motorModel, QWidget* parent)
     : QDialog(parent),
-      motorId_(motorId)
+      motorId_(motorId),
+      motorModel_(motorModel)
 {
     setAttribute(Qt::WA_DeleteOnClose, true);
     buildUi();
@@ -76,7 +77,9 @@ int ParameterWindow::motorId() const
 
 void ParameterWindow::buildUi()
 {
-    setWindowTitle(QStringLiteral("RS03 电机 ID %1 单参数表").arg(motorId_));
+    setWindowTitle(QStringLiteral("%1 电机 ID %2 单参数表")
+                       .arg(MotorModels::toString(motorModel_))
+                       .arg(motorId_));
     resize(1420, 820);
 
     auto* root = new QVBoxLayout(this);
@@ -88,6 +91,8 @@ void ParameterWindow::buildUi()
     auto* idLabel = new QLabel(QStringLiteral("ID %1").arg(motorId_), this);
     idLabel->setStyleSheet(QStringLiteral("font-weight: 600;"));
     summaryLayout->addWidget(idLabel);
+    summaryLayout->addSpacing(16);
+    summaryLayout->addWidget(new QLabel(QStringLiteral("型号：%1").arg(MotorModels::toString(motorModel_)), this));
     summaryLayout->addSpacing(16);
     protocolLabel_ = new QLabel(QStringLiteral("当前协议：未知"), this);
     summaryLayout->addWidget(protocolLabel_);
@@ -127,7 +132,7 @@ void ParameterWindow::buildUi()
 
     auto* warningLabel = new QLabel(
         QStringLiteral(
-            "本窗口使用说明书公开的0x7005至0x702E单参数列表。"
+            "本窗口根据所选机器人 YAML 中的实际 motor_model 使用 RS03 或 RS04 对应的 0x7005 至 0x702E 单参数表。"
             "程序会自动识别目标电机当前生效的是私有协议还是MIT协议，并先发送对应停止帧。"
             "私有协议使用通信类型17、18和22完成读取、写入和保存。MIT协议使用指令14、15和12。"
             "两套协议访问的是同一组0x70xx参数变量。"),
@@ -187,7 +192,7 @@ void ParameterWindow::buildUi()
 
 void ParameterWindow::populateTable()
 {
-    const QVector<RS03ParameterDefinition>& definitions = RS03Parameter::all();
+    const QVector<RS03ParameterDefinition>& definitions = RS03Parameter::all(motorModel_);
     table_->setRowCount(definitions.size());
 
     for (int row = 0; row < definitions.size(); ++row)
@@ -281,7 +286,7 @@ QList<int> ParameterWindow::readableRows(const QList<int>& rows) const
             continue;
         }
         const RS03ParameterDefinition* definition =
-            RS03Parameter::find(static_cast<uint16_t>(item->data(Qt::UserRole).toInt()));
+            RS03Parameter::find(motorModel_, static_cast<uint16_t>(item->data(Qt::UserRole).toInt()));
         if (definition != nullptr && definition->readable())
         {
             result.push_back(row);
@@ -354,7 +359,7 @@ void ParameterWindow::writeCurrent()
 
     const int parameterIndex = table_->item(row, ColumnIndex)->data(Qt::UserRole).toInt();
     const RS03ParameterDefinition* definition =
-        RS03Parameter::find(static_cast<uint16_t>(parameterIndex));
+        RS03Parameter::find(motorModel_, static_cast<uint16_t>(parameterIndex));
     if (definition == nullptr)
     {
         return;
@@ -497,7 +502,7 @@ void ParameterWindow::onParameterReadResult(
     {
         table_->item(row, ColumnCurrentValue)->setText(value);
         const RS03ParameterDefinition* definition =
-            RS03Parameter::find(static_cast<uint16_t>(parameterIndex));
+            RS03Parameter::find(motorModel_, static_cast<uint16_t>(parameterIndex));
         if (definition != nullptr && definition->writable())
         {
             QTableWidgetItem* newValue = table_->item(row, ColumnNewValue);
@@ -536,7 +541,7 @@ void ParameterWindow::onParameterWriteResult(
         if (ok && !value.isEmpty())
         {
             const RS03ParameterDefinition* definition =
-                RS03Parameter::find(static_cast<uint16_t>(parameterIndex));
+                RS03Parameter::find(motorModel_, static_cast<uint16_t>(parameterIndex));
             if (definition != nullptr && definition->readable())
             {
                 table_->item(row, ColumnCurrentValue)->setText(value);
@@ -604,7 +609,8 @@ QString ParameterWindow::csvEscape(const QString& text)
 
 void ParameterWindow::exportCsv()
 {
-    const QString defaultName = QStringLiteral("rs03_motor_%1_parameters_%2.csv")
+    const QString defaultName = QStringLiteral("%1_motor_%2_parameters_%3.csv")
+                                    .arg(MotorModels::toString(motorModel_).toLower())
                                     .arg(motorId_)
                                     .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss")));
     const QString path = QFileDialog::getSaveFileName(

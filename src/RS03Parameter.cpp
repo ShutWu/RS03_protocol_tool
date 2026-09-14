@@ -158,31 +158,31 @@ bool RS03ParameterDefinition::highRisk() const
     }
 }
 
-const QVector<RS03ParameterDefinition>& RS03Parameter::all()
+const QVector<RS03ParameterDefinition>& RS03Parameter::all(const MotorModel model)
 {
-    // 仅包含说明书“可读写单个参数列表”中明确公开给通信类型17/18、MIT指令14/15使用的索引。
-    // 第16至19页的0x0000、0x1000、0x2000、0x3000内部参数表未公开对应CAN刷新协议，不能直接套用单参数指令。
-    static const QVector<RS03ParameterDefinition> definitions = {
+    // 两种型号均只开放说明书“可读写单个参数列表”中的 0x70xx 接口。
+    // RS03 和 RS04 的报文格式基本相同，但电流、转矩上限、部分默认值和读写属性不同。
+    static const QVector<RS03ParameterDefinition> rs03Definitions = {
         P(0x7005, "run_mode", RS03ParameterType::UInt8, RS03ParameterAccess::ReadWrite,
           "0", "5", "", "运行模式。有效值为0运控、1位置PP、2速度、3电流、5位置CSP；不允许值4。"),
         P(0x7006, "iq_ref", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "-43", "43", "A", "电流模式Iq指令。写入后在电机再次使能且处于电流模式时生效。"),
+          "-43", "43", "A", "RS03 电流模式 Iq 指令。"),
         P(0x700A, "spd_ref", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "-20", "20", "rad/s", "速度模式目标转速。"),
+          "-20", "20", "rad/s", "RS03 速度模式目标转速。"),
         P(0x700B, "limit_torque", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "0", "60", "N·m", "转矩限制。不要在不了解机械和热限制时增大。"),
+          "0", "60", "N·m", "RS03 转矩限制。不要在不了解机械和热限制时增大。"),
         P(0x7010, "cur_kp", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "", "", "", "电流环Kp，手册参考默认值0.17。错误设置可能导致振荡或过流。"),
+          "", "", "", "RS03 电流环Kp，手册参考默认值0.17。错误设置可能导致振荡或过流。"),
         P(0x7011, "cur_ki", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "", "", "", "电流环Ki，手册参考默认值0.012。错误设置可能导致振荡或过流。"),
+          "", "", "", "RS03 电流环Ki，手册参考默认值0.012。错误设置可能导致振荡或过流。"),
         P(0x7014, "cur_filt_gain", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "0", "1", "", "电流滤波系数，手册参考默认值0.1。"),
+          "0", "1", "", "RS03 电流滤波系数，手册参考默认值0.1。"),
         P(0x7016, "loc_ref", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "", "", "rad", "位置模式角度指令。写入后在电机再次使能且处于对应位置模式时生效。"),
+          "", "", "rad", "位置模式角度指令。写入后在再次使能且处于对应位置模式时生效。"),
         P(0x7017, "limit_spd", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "0", "20", "rad/s", "CSP位置模式速度限制。"),
+          "0", "20", "rad/s", "RS03 CSP位置模式速度限制。"),
         P(0x7018, "limit_cur", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "0", "43", "A", "速度和位置模式电流限制。"),
+          "0", "43", "A", "RS03 速度和位置模式电流限制。"),
         P(0x7019, "mechPos", RS03ParameterType::Float32, RS03ParameterAccess::ReadOnly,
           "", "", "rad", "负载端计圈机械角度。"),
         P(0x701A, "iqf", RS03ParameterType::Float32, RS03ParameterAccess::ReadOnly,
@@ -190,31 +190,31 @@ const QVector<RS03ParameterDefinition>& RS03Parameter::all()
         P(0x701B, "mechVel", RS03ParameterType::Float32, RS03ParameterAccess::ReadOnly,
           "", "", "rad/s", "负载端转速。"),
         P(0x701C, "VBUS", RS03ParameterType::Float32, RS03ParameterAccess::ReadOnly,
-          "", "", "V", "母线电压。可用于验证MIT指令14是否正常响应。"),
+          "", "", "V", "母线电压。"),
         P(0x701E, "loc_kp", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "", "", "", "位置环Kp，手册参考默认值60。"),
+          "", "", "", "RS03 位置环Kp，手册参考默认值60。"),
         P(0x701F, "spd_kp", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "", "", "", "速度环Kp，手册参考默认值6。"),
+          "", "", "", "RS03 速度环Kp，手册参考默认值6。"),
         P(0x7020, "spd_ki", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "", "", "", "速度环Ki，手册参考默认值0.02。"),
+          "", "", "", "RS03 速度环Ki，手册参考默认值0.02。"),
         P(0x7021, "spd_filt_gain", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "", "", "", "速度滤波值，手册参考默认值0.1。"),
+          "", "", "", "RS03 速度滤波值，手册参考默认值0.1。"),
         P(0x7022, "acc_rad", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "", "", "rad/s²", "速度模式加速度，手册参考默认值20。"),
+          "", "", "rad/s²", "RS03 速度模式加速度，手册参考默认值20。"),
         P(0x7024, "vel_max", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
           "", "", "rad/s", "PP位置模式速度，手册参考默认值10。"),
         P(0x7025, "acc_set", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
           "", "", "rad/s²", "PP位置模式加速度，手册参考默认值10。"),
         P(0x7026, "EPScan_time", RS03ParameterType::UInt16, RS03ParameterAccess::WriteOnly,
-          "1", "", "", "主动上报时间设置。1代表10ms，每增加1，上报间隔增加5ms。手册标记为仅写。"),
+          "1", "", "", "RS03 手册标记为仅写。1代表10ms，每增加1，上报间隔增加5ms。"),
         P(0x7028, "cantimeout", RS03ParameterType::UInt32, RS03ParameterAccess::WriteOnly,
-          "0", "", "", "CAN超时阈值。20000代表约1s，0关闭。手册标记为仅写。"),
+          "0", "", "", "RS03 手册标记为仅写。20000代表约1s，0关闭。"),
         P(0x7029, "zero_sta", RS03ParameterType::UInt8, RS03ParameterAccess::WriteOnly,
-          "0", "1", "", "零点标志位。0表示0至2π，1表示-π至π。手册标记为仅写。"),
+          "0", "1", "", "RS03 手册标记为仅写。0表示0至2π，1表示-π至π。"),
         P(0x702A, "damper", RS03ParameterType::UInt8, RS03ParameterAccess::ReadWrite,
           "0", "1", "", "阻尼开关。修改会影响掉电反驱保护行为。"),
         P(0x702B, "add_offset", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
-          "", "", "rad", "零位偏置。修改前必须明确零位定义。"),
+          "", "", "rad", "零位偏置。公开0x70xx参数表未给出上下限，修改前必须明确零位定义。"),
         P(0x702C, "alveolous_open", RS03ParameterType::UInt8, RS03ParameterAccess::ReadWrite,
           "0", "1", "", "齿槽补偿开关。只有完成对应标定后才应开启。"),
         P(0x702D, "iq_test", RS03ParameterType::UInt8, RS03ParameterAccess::ReadWrite,
@@ -222,12 +222,83 @@ const QVector<RS03ParameterDefinition>& RS03Parameter::all()
         P(0x702E, "dcc_set", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
           "", "", "rad/s²", "PP模式减速度，手册参考默认值10。常态下可能未启用。")
     };
-    return definitions;
+
+    static const QVector<RS03ParameterDefinition> rs04Definitions = {
+        P(0x7005, "run_mode", RS03ParameterType::UInt8, RS03ParameterAccess::ReadWrite,
+          "0", "5", "", "运行模式。有效值为0运控、1位置PP、2速度、3电流、5位置CSP；不允许值4。"),
+        P(0x7006, "iq_ref", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "-90", "90", "A", "RS04 电流模式 Iq 指令。"),
+        P(0x700A, "spd_ref", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "-20", "20", "rad/s", "RS04 速度模式目标转速。"),
+        P(0x700B, "limit_torque", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "0", "120", "N·m", "RS04 转矩限制。不要在不了解机械和热限制时增大。"),
+        P(0x7010, "cur_kp", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "", "RS04 电流环Kp，手册参考默认值0.05。错误设置可能导致振荡或过流。"),
+        P(0x7011, "cur_ki", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "", "RS04 电流环Ki，手册参考默认值0.05。错误设置可能导致振荡或过流。"),
+        P(0x7014, "cur_filt_gain", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "0", "1", "", "RS04 电流滤波系数，手册参考默认值0.06。"),
+        P(0x7016, "loc_ref", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "rad", "位置模式角度指令。写入后在再次使能且处于对应位置模式时生效。"),
+        P(0x7017, "limit_spd", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "0", "20", "rad/s", "RS04 CSP位置模式速度限制。"),
+        P(0x7018, "limit_cur", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "0", "90", "A", "RS04 速度和位置模式电流限制。"),
+        P(0x7019, "mechPos", RS03ParameterType::Float32, RS03ParameterAccess::ReadOnly,
+          "", "", "rad", "负载端计圈机械角度。"),
+        P(0x701A, "iqf", RS03ParameterType::Float32, RS03ParameterAccess::ReadOnly,
+          "-90", "90", "A", "RS04 Iq滤波值。"),
+        P(0x701B, "mechVel", RS03ParameterType::Float32, RS03ParameterAccess::ReadOnly,
+          "", "", "rad/s", "负载端转速。"),
+        P(0x701C, "VBUS", RS03ParameterType::Float32, RS03ParameterAccess::ReadOnly,
+          "", "", "V", "母线电压。"),
+        P(0x701E, "loc_kp", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "", "RS04 位置环Kp，手册参考默认值80。"),
+        P(0x701F, "spd_kp", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "", "RS04 速度环Kp，手册参考默认值6。"),
+        P(0x7020, "spd_ki", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "", "RS04 速度环Ki，手册参考默认值0.02。"),
+        P(0x7021, "spd_filt_gain", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "", "RS04 速度滤波值，手册参考默认值0.1。"),
+        P(0x7022, "acc_rad", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "rad/s²", "RS04 速度模式加速度，手册参考默认值10。"),
+        P(0x7024, "vel_max", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "rad/s", "RS04 PP位置模式速度，手册参考默认值10。"),
+        P(0x7025, "acc_set", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "rad/s²", "RS04 PP位置模式加速度，手册参考默认值10。"),
+        P(0x7026, "EPScan_time", RS03ParameterType::UInt16, RS03ParameterAccess::ReadWrite,
+          "1", "", "", "RS04 主动上报时间设置。1代表10ms，每增加1，上报间隔增加5ms。"),
+        P(0x7028, "cantimeout", RS03ParameterType::UInt32, RS03ParameterAccess::ReadWrite,
+          "0", "", "", "RS04 CAN超时阈值。20000代表约1s，0关闭。"),
+        P(0x7029, "zero_sta", RS03ParameterType::UInt8, RS03ParameterAccess::ReadWrite,
+          "0", "1", "", "RS04 零点标志位。0表示0至2π，1表示-π至π。"),
+        P(0x702A, "damper", RS03ParameterType::UInt8, RS03ParameterAccess::ReadWrite,
+          "0", "1", "", "阻尼开关。修改会影响掉电反驱保护行为。"),
+        P(0x702B, "add_offset", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "rad", "RS04 零位偏置。公开0x70xx参数表未给出上下限，修改前必须明确零位定义。"),
+        P(0x702C, "alveolous_open", RS03ParameterType::UInt8, RS03ParameterAccess::ReadWrite,
+          "0", "1", "", "齿槽补偿开关。只有完成对应标定后才应开启。"),
+        P(0x702D, "iq_test", RS03ParameterType::UInt8, RS03ParameterAccess::ReadWrite,
+          "0", "1", "", "电机初始化校准开关。重新上电后会改变初始化过程。"),
+        P(0x702E, "dcc_set", RS03ParameterType::Float32, RS03ParameterAccess::ReadWrite,
+          "", "", "rad/s²", "RS04 PP模式减速度，手册参考默认值10。常态下可能未启用。")
+    };
+
+    static const QVector<RS03ParameterDefinition> emptyDefinitions;
+    if (model == MotorModel::RS04)
+    {
+        return rs04Definitions;
+    }
+    if (model == MotorModel::RS03)
+    {
+        return rs03Definitions;
+    }
+    return emptyDefinitions;
 }
 
-const RS03ParameterDefinition* RS03Parameter::find(const uint16_t index)
+const RS03ParameterDefinition* RS03Parameter::find(const MotorModel model, const uint16_t index)
 {
-    const QVector<RS03ParameterDefinition>& definitions = all();
+    const QVector<RS03ParameterDefinition>& definitions = all(model);
     for (const RS03ParameterDefinition& definition : definitions)
     {
         if (definition.index == index)
@@ -236,6 +307,16 @@ const RS03ParameterDefinition* RS03Parameter::find(const uint16_t index)
         }
     }
     return nullptr;
+}
+
+const QVector<RS03ParameterDefinition>& RS03Parameter::all()
+{
+    return all(MotorModel::RS03);
+}
+
+const RS03ParameterDefinition* RS03Parameter::find(const uint16_t index)
+{
+    return find(MotorModel::RS03, index);
 }
 
 QString RS03Parameter::indexText(const uint16_t index)

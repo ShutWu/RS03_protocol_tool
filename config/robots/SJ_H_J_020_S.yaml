@@ -1,0 +1,44 @@
+robot_main:
+  ros__parameters:
+    # Increment config_version only when the parameter schema changes.
+    robot_main.config_version: 5
+    robot_main.robot_id: "SJ_H_J_020_S"
+
+    # Installed motor model for each [branch][body] slot, flattened row-major.
+    # body 0 (hip/J0) remains RS03; body 1/2 (thigh/calf, J1/J2) use RS04.
+    # Wheel IDs 101/103/105 remain AK80; non-wheel slots are NONE.
+    robot_motor.motor_model: ["RS03", "RS03", "RS03", "AK80",
+                              "RS03", "RS03", "RS03", "NONE",
+                              "RS03", "RS03", "RS03", "AK80",
+                              "RS03", "RS03", "RS03", "NONE",
+                              "RS03", "RS03", "RS03", "AK80",
+                              "RS03", "RS03", "RS03", "NONE"]
+
+    # J1/J2/J3 software joint limits in radians.
+    # Current values correspond to [-71, -67, -151] and [71, 91, 151] degrees.
+    robot_motor.joint_angle_min: [-1.239184, -1.169371, -2.635447]
+    robot_motor.joint_angle_max: [1.239184, 1.588250, 2.635447]
+
+    robot_motor.User_MotorZERO: [0.0, -1.105644, 2.394994, 0.0,
+                                0.0, -1.382301, 2.617994, 0.0,  # pure leg
+                                0.0, -1.135644, 2.594994, 0.0, # 1号的这条轮腿膝关节偏置有问题，手动调整。
+                                0.0, -1.382301, 2.617994, 0.0,
+                                0.0, -1.045644, 2.500994, 0.0, # 1号的最后一条轮腿膝关节偏置有问题，手动调整。
+                                0.0, -1.382301, 2.617994, 0.0]
+
+    # Stable device slots are resolved to runtime DeviceInd values by serial number.
+    robot_can.logical_device_ind: [0, 0, 1]
+    robot_can.logical_can_ind: [1, 0, 0]
+    robot_can.device_serial_numbers: ["31F100062AA", "31F10005B51"]
+
+    robot_main.motor_setzero: 0
+
+    # Write the RobStride (RS03/RS04) servo position-loop loc_kp through the MIT parameter protocol.
+    # This does not switch the motor run_mode to MIT motion-control mode.
+    robot_main.robstride_loc_kp_write_enable: true
+    robot_main.robstride_loc_kp: 140.0
+
+    robot_main.body_PV_estimation: [0.02, 0.02,
+                                    0.002,
+                                    0.001, 0.1,
+                                    0.001]

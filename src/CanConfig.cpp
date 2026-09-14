@@ -1,5 +1,7 @@
 #include "CanConfig.h"
 
+#include "RobotConfig.h"
+
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -84,7 +86,7 @@ bool CanConfig::isValid(QString* error) const
         {
             if (id < 1 || id > 18)
             {
-                SetError(error, QStringLiteral("RS03 电机 ID 必须在 1 到 18 之间，当前为 %1。").arg(id));
+                SetError(error, QStringLiteral("RobStride 关节电机 ID 必须在 1 到 18 之间，当前为 %1。").arg(id));
                 return false;
             }
             if (motorSet.contains(id))
@@ -102,6 +104,21 @@ bool CanConfig::isValid(QString* error) const
         {
             SetError(error, QStringLiteral("电机 ID %1 未配置到任何逻辑 CAN 通道。").arg(id));
             return false;
+        }
+    }
+
+    if (!motorModels.isEmpty())
+    {
+        for (int id = 1; id <= 18; ++id)
+        {
+            const MotorModel model = motorModelForMotor(id);
+            if (!MotorModels::isRobStride(model))
+            {
+                SetError(error, QStringLiteral("电机 ID %1 的型号必须为 RS03 或 RS04，当前为 %2。")
+                                    .arg(id)
+                                    .arg(MotorModels::toString(model)));
+                return false;
+            }
         }
     }
 
@@ -158,6 +175,11 @@ bool CanConfig::isValid(QString* error) const
 int CanConfig::logicalChannelForMotor(const int motorId) const
 {
     return motorToLogicalChannel.value(motorId, -1);
+}
+
+MotorModel CanConfig::motorModelForMotor(const int motorId) const
+{
+    return motorModels.value(motorId, MotorModel::Unknown);
 }
 
 QString CanConfig::logicalChannelName(const int logicalIndex) const
@@ -260,6 +282,69 @@ bool CanConfig::loadFromFile(const QString& path, CanConfig* out, QString* error
         {
             config.motorToLogicalChannel.insert(id, logical);
         }
+    }
+
+    QString validationError;
+    if (!config.isValid(&validationError))
+    {
+        SetError(error, validationError);
+        return false;
+    }
+
+    *out = config;
+    return true;
+}
+
+
+bool CanConfig::loadFromFiles(
+    const QString& toolConfigPath,
+    const QString& robotYamlPath,
+    CanConfig* out,
+    QString* error)
+{
+    if (out == nullptr)
+    {
+        SetError(error, QStringLiteral("输出配置对象为空。"));
+        return false;
+    }
+
+    CanConfig config;
+    QString toolError;
+    if (!CanConfig::loadFromFile(toolConfigPath, &config, &toolError))
+    {
+        SetError(error, QStringLiteral("通信配置加载失败：%1").arg(toolError));
+        return false;
+    }
+
+    RobotConfig robot;
+    QString robotError;
+    if (!RobotConfig::loadFromYaml(robotYamlPath, &robot, &robotError))
+    {
+        SetError(error, QStringLiteral("机器人配置加载失败：%1").arg(robotError));
+        return false;
+    }
+
+    config.robotId = robot.robotId;
+    config.robotConfigPath = robot.sourcePath;
+    config.deviceSerialNumbers = robot.deviceSerialNumbers;
+    config.motorModels = robot.motorModelsById;
+
+    config.logicalChannels.clear();
+    config.motorToLogicalChannel.clear();
+    for (int logical = 0; logical < 3; ++logical)
+    {
+        LogicalChannelConfig channel;
+        channel.name = QStringLiteral("CAN%1").arg(logical);
+        channel.deviceSlot = robot.logicalDeviceIndices.at(logical);
+        channel.canIndex = robot.logicalCanIndices.at(logical);
+        const int firstMotorId = logical * 6 + 1;
+        for (int offset = 0; offset < 6; ++offset)
+        {
+            const int motorId = firstMotorId + offset;
+            channel.motorIds.push_back(motorId);
+            config.motorToLogicalChannel.insert(motorId, logical);
+        }
+        config.logicalChannels.push_back(channel);
     }
 
     QString validationError;

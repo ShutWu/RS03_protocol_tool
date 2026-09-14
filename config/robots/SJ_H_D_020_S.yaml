@@ -1,0 +1,45 @@
+robot_main:
+  ros__parameters:
+    # Increment config_version only when the parameter schema changes.
+    robot_main.config_version: 5
+    robot_main.robot_id: "SJ_H_D_020_S"
+
+    # Installed motor model for each [branch][body] slot, flattened row-major.
+    # body 0/1/2 are the three leg joints; body 3 is the wheel slot.
+    # SJ_H_D_020_S uses RS03 for all 18 leg-joint motors and AK80 for wheels.
+    robot_motor.motor_model: ["RS03", "RS04", "RS04", "AK80",
+                              "RS03", "RS04", "RS04", "NONE",
+                              "RS03", "RS04", "RS04", "AK80",
+                              "RS03", "RS04", "RS04", "NONE",
+                              "RS03", "RS04", "RS04", "AK80",
+                              "RS03", "RS04", "RS04", "NONE"]
+
+    # J1/J2/J3 software joint limits in radians. Update these only from the
+    # verified mechanical limits of this robot.
+    # Current values correspond to [-71, -74, -153] and [71, 91, 153] degrees.
+    robot_motor.joint_angle_min: [-1.239184, -1.169371, -2.635447]
+    robot_motor.joint_angle_max: [1.239184, 1.588250, 2.635447]
+
+    robot_motor.User_MotorZERO: [0.0, -1.291543646, 2.687807048, 0.0, # wheel leg
+                                0.0, -1.382301, 2.617994, 0.0,  # pure leg
+                                0.0, -1.291543646, 2.687807048, 0.0,
+                                0.0, -1.382301, 2.617994, 0.0,
+                                0.0, -1.291543646, 2.687807048, 0.0,
+                                0.0, -1.382301, 2.617994, 0.0] # 加工纯腿
+
+    # Stable device slots are resolved to runtime DeviceInd values by serial number.
+    robot_can.logical_device_ind: [0, 0, 1]
+    robot_can.logical_can_ind: [1, 0, 0]
+    robot_can.device_serial_numbers: ["31F1000638D", "31F10006403"]
+
+    robot_main.motor_setzero: 0
+
+    # Write the RobStride (RS03/RS04) servo position-loop loc_kp through the MIT parameter protocol.
+    # This does not switch the motor run_mode to MIT motion-control mode.
+    robot_main.robstride_loc_kp_write_enable: true
+    robot_main.robstride_loc_kp: 140.0
+
+    robot_main.body_PV_estimation: [0.02, 0.02,
+                                    0.002,
+                                    0.001, 0.1,
+                                    0.001]

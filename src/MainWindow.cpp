@@ -1,14 +1,19 @@
 #include "MainWindow.h"
 
+#include "BatchGainWindow.h"
 #include "CanConfig.h"
 #include "CanWorker.h"
 #include "ParameterWindow.h"
 #include "RS03Protocol.h"
 
 #include <QCheckBox>
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QDir>
 #include <QDateTime>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -21,6 +26,8 @@
 #include <QTableWidget>
 #include <QStringList>
 #include <QTextStream>
+#include <QSignalBlocker>
+#include <QSet>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -31,6 +38,7 @@ enum TableColumn
 {
     ColumnSelect = 0,
     ColumnId,
+    ColumnModel,
     ColumnChannel,
     ColumnOnline,
     ColumnActiveProtocol,
@@ -52,9 +60,13 @@ QTableWidgetItem* MakeReadOnlyItem(const QString& text = QString())
 }
 }
 
-MainWindow::MainWindow(const QString& initialConfigPath, QWidget* parent)
+MainWindow::MainWindow(
+    const QString& initialConfigPath,
+    const QString& initialRobotConfigPath,
+    QWidget* parent)
     : QMainWindow(parent),
-      initialConfigPath_(initialConfigPath)
+      initialConfigPath_(initialConfigPath),
+      initialRobotConfigPath_(initialRobotConfigPath)
 {
     buildUi();
 
@@ -74,6 +86,36 @@ MainWindow::MainWindow(const QString& initialConfigPath, QWidget* parent)
     workerThread_.start();
 
     configPathEdit_->setText(initialConfigPath_);
+    populateRobotChoices();
+    {
+        const QSignalBlocker blocker(robotComboBox_);
+        int initialIndex = -1;
+        for (int i = 0; i < robotComboBox_->count(); ++i)
+        {
+            if (QFileInfo(robotComboBox_->itemData(i).toString()).absoluteFilePath() ==
+                QFileInfo(initialRobotConfigPath_).absoluteFilePath())
+            {
+                initialIndex = i;
+                break;
+            }
+        }
+        if (initialIndex < 0 && QFileInfo::exists(initialRobotConfigPath_))
+        {
+            robotComboBox_->addItem(
+                QFileInfo(initialRobotConfigPath_).completeBaseName(),
+                QFileInfo(initialRobotConfigPath_).absoluteFilePath());
+            initialIndex = robotComboBox_->count() - 1;
+        }
+        if (initialIndex >= 0)
+        {
+            robotComboBox_->setCurrentIndex(initialIndex);
+            robotPathEdit_->setText(robotComboBox_->itemData(initialIndex).toString());
+        }
+        else
+        {
+            robotPathEdit_->setText(initialRobotConfigPath_);
+        }
+    }
     populateRowsFromConfig();
     loadConfig();
 }
@@ -99,7 +141,7 @@ MainWindow::~MainWindow()
 
 void MainWindow::buildUi()
 {
-    setWindowTitle(QStringLiteral("RS03 协议转换、单电机置零与双协议参数工具 v1.7"));
+    setWindowTitle(QStringLiteral("RobStride RS03/RS04 协议与参数工具 v2.0"));
     resize(1440, 860);
 
     auto* central = new QWidget(this);
@@ -107,18 +149,35 @@ void MainWindow::buildUi()
     root->setContentsMargins(12, 12, 12, 12);
     root->setSpacing(10);
 
-    auto* configGroup = new QGroupBox(QStringLiteral("CAN 配置"), central);
+    auto* configGroup = new QGroupBox(QStringLiteral("机器人与 CAN 配置"), central);
     auto* configLayout = new QVBoxLayout(configGroup);
+
+    auto* robotLayout = new QHBoxLayout;
+    robotComboBox_ = new QComboBox(configGroup);
+    robotComboBox_->setMinimumWidth(190);
+    robotPathEdit_ = new QLineEdit(configGroup);
+    robotPathEdit_->setReadOnly(true);
+    robotBrowseButton_ = new QPushButton(QStringLiteral("选择 YAML"), configGroup);
+    loadConfigButton_ = new QPushButton(QStringLiteral("加载/应用"), configGroup);
+    robotLayout->addWidget(new QLabel(QStringLiteral("机器人型号"), configGroup));
+    robotLayout->addWidget(robotComboBox_);
+    robotLayout->addWidget(new QLabel(QStringLiteral("机器人配置"), configGroup));
+    robotLayout->addWidget(robotPathEdit_, 1);
+    robotLayout->addWidget(robotBrowseButton_);
+    robotLayout->addWidget(loadConfigButton_);
+    configLayout->addLayout(robotLayout);
 
     auto* pathLayout = new QHBoxLayout;
     configPathEdit_ = new QLineEdit(configGroup);
-    browseButton_ = new QPushButton(QStringLiteral("选择配置"), configGroup);
-    loadConfigButton_ = new QPushButton(QStringLiteral("加载配置"), configGroup);
-    pathLayout->addWidget(new QLabel(QStringLiteral("配置文件"), configGroup));
+    browseButton_ = new QPushButton(QStringLiteral("选择通信配置"), configGroup);
+    pathLayout->addWidget(new QLabel(QStringLiteral("通信参数文件"), configGroup));
     pathLayout->addWidget(configPathEdit_, 1);
     pathLayout->addWidget(browseButton_);
-    pathLayout->addWidget(loadConfigButton_);
     configLayout->addLayout(pathLayout);
+
+    robotSummaryLabel_ = new QLabel(QStringLiteral("机器人配置尚未加载。"), configGroup);
+    robotSummaryLabel_->setWordWrap(true);
+    configLayout->addWidget(robotSummaryLabel_);
 
     auto* connectionLayout = new QHBoxLayout;
     enumerateButton_ = new QPushButton(QStringLiteral("枚举 CAN 盒"), configGroup);
@@ -137,19 +196,21 @@ void MainWindow::buildUi()
     configLayout->addWidget(deviceLabel_);
     root->addWidget(configGroup);
 
-    auto* operationGroup = new QGroupBox(QStringLiteral("扫描、协议转换、单电机置零与参数访问"), central);
+    auto* operationGroup = new QGroupBox(QStringLiteral("RS03/RS04 扫描、协议转换、单电机置零与参数访问"), central);
     auto* operationLayout = new QVBoxLayout(operationGroup);
 
     auto* operationButtons = new QHBoxLayout;
-    scanButton_ = new QPushButton(QStringLiteral("扫描 18 个电机"), operationGroup);
+    scanButton_ = new QPushButton(QStringLiteral("扫描 18 个关节电机"), operationGroup);
     selectAllButton_ = new QPushButton(QStringLiteral("全选"), operationGroup);
     toMitButton_ = new QPushButton(QStringLiteral("选中项转为 MIT"), operationGroup);
     toPrivateButton_ = new QPushButton(QStringLiteral("选中项转为私有协议"), operationGroup);
+    batchGainButton_ = new QPushButton(QStringLiteral("批量设置环路增益"), operationGroup);
     exportButton_ = new QPushButton(QStringLiteral("导出 CSV"), operationGroup);
     operationButtons->addWidget(scanButton_);
     operationButtons->addWidget(selectAllButton_);
     operationButtons->addWidget(toMitButton_);
     operationButtons->addWidget(toPrivateButton_);
+    operationButtons->addWidget(batchGainButton_);
     operationButtons->addWidget(exportButton_);
     operationButtons->addStretch(1);
     operationLayout->addLayout(operationButtons);
@@ -160,7 +221,7 @@ void MainWindow::buildUi()
     operationLayout->addWidget(safetyCheckBox_);
 
     auto* safetyNotice = new QLabel(
-        QStringLiteral("协议切换写入成功后必须将电机电源完全断电再重新上电。每行的“设当前零位”只作用于该行电机。MIT 置零复用 robot_main 的实机验证顺序，并保留模式切换前后的重复失能步骤。参数读写前也会发送停止帧。"),
+        QStringLiteral("RS03/RS04 型号由所选机器人 YAML 的 robot_motor.motor_model 实际数组确定，不自动猜测型号。协议切换成功后必须将电机电源完全断电再重新上电。每行的设当前零位只作用于该行电机。参数读写前会先发送停止帧。"),
         operationGroup);
     safetyNotice->setWordWrap(true);
     operationLayout->addWidget(safetyNotice);
@@ -169,6 +230,7 @@ void MainWindow::buildUi()
     motorTable_->setHorizontalHeaderLabels({
         QStringLiteral("选中"),
         QStringLiteral("电机 ID"),
+        QStringLiteral("型号"),
         QStringLiteral("逻辑通道"),
         QStringLiteral("在线"),
         QStringLiteral("当前活动协议"),
@@ -212,6 +274,9 @@ void MainWindow::buildUi()
     setCentralWidget(central);
 
     connect(browseButton_, &QPushButton::clicked, this, &MainWindow::chooseConfigFile);
+    connect(robotBrowseButton_, &QPushButton::clicked, this, &MainWindow::chooseRobotConfigFile);
+    connect(robotComboBox_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &MainWindow::onRobotSelectionChanged);
     connect(loadConfigButton_, &QPushButton::clicked, this, &MainWindow::loadConfig);
     connect(enumerateButton_, &QPushButton::clicked, this, [this]
     {
@@ -229,6 +294,7 @@ void MainWindow::buildUi()
     connect(selectAllButton_, &QPushButton::clicked, this, &MainWindow::selectAllMotors);
     connect(toMitButton_, &QPushButton::clicked, this, &MainWindow::convertToMit);
     connect(toPrivateButton_, &QPushButton::clicked, this, &MainWindow::convertToPrivate);
+    connect(batchGainButton_, &QPushButton::clicked, this, &MainWindow::openBatchGainWindow);
     connect(exportButton_, &QPushButton::clicked, this, &MainWindow::exportCsv);
     connect(safetyCheckBox_, &QCheckBox::toggled, this, [this]
     {
@@ -238,51 +304,206 @@ void MainWindow::buildUi()
     updateControls();
 }
 
+void MainWindow::populateRobotChoices()
+{
+    robotComboBox_->clear();
+
+    QStringList directories;
+    const QFileInfo initialInfo(initialRobotConfigPath_);
+    if (!initialInfo.absolutePath().isEmpty())
+    {
+        directories.push_back(initialInfo.absolutePath());
+    }
+
+    const QString appDir = QCoreApplication::applicationDirPath();
+    directories.push_back(QDir(appDir).filePath(QStringLiteral("config/robots")));
+    directories.push_back(QDir(appDir).filePath(QStringLiteral("../config/robots")));
+
+    QSet<QString> addedNames;
+    for (const QString& directoryPath : directories)
+    {
+        QDir directory(directoryPath);
+        if (!directory.exists())
+        {
+            continue;
+        }
+
+        const QFileInfoList files = directory.entryInfoList(
+            {QStringLiteral("*.yaml"), QStringLiteral("*.yml")},
+            QDir::Files | QDir::Readable,
+            QDir::Name);
+        for (const QFileInfo& file : files)
+        {
+            const QString absolutePath = file.absoluteFilePath();
+            const QString robotName = file.completeBaseName();
+            if (addedNames.contains(robotName))
+            {
+                continue;
+            }
+            addedNames.insert(robotName);
+            robotComboBox_->addItem(robotName, absolutePath);
+        }
+    }
+}
+
 void MainWindow::chooseConfigFile()
 {
     const QString path = QFileDialog::getOpenFileName(
         this,
-        QStringLiteral("选择 CAN 配置文件"),
+        QStringLiteral("选择通信参数配置文件"),
         configPathEdit_->text(),
         QStringLiteral("JSON 配置 (*.json);;所有文件 (*)"));
     if (!path.isEmpty())
     {
         configPathEdit_->setText(path);
+        configReady_ = false;
+        localConfigReady_ = false;
+        robotSummaryLabel_->setText(QStringLiteral("通信参数文件已变更，请重新加载/应用机器人配置。"));
+        updateControls();
+    }
+}
+
+void MainWindow::chooseRobotConfigFile()
+{
+    if (canOpen_)
+    {
+        QMessageBox::warning(this, QStringLiteral("请先关闭 CAN"), QStringLiteral("切换机器人配置前必须先关闭 CAN。"));
+        return;
+    }
+
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        QStringLiteral("选择机器人 YAML"),
+        robotPathEdit_->text(),
+        QStringLiteral("机器人 YAML (*.yaml *.yml);;所有文件 (*)"));
+    if (path.isEmpty())
+    {
+        return;
+    }
+
+    const QString absolutePath = QFileInfo(path).absoluteFilePath();
+    int index = -1;
+    for (int i = 0; i < robotComboBox_->count(); ++i)
+    {
+        if (QFileInfo(robotComboBox_->itemData(i).toString()).absoluteFilePath() == absolutePath)
+        {
+            index = i;
+            break;
+        }
+    }
+    if (index < 0)
+    {
+        robotComboBox_->addItem(QFileInfo(path).completeBaseName(), absolutePath);
+        index = robotComboBox_->count() - 1;
+    }
+    robotComboBox_->setCurrentIndex(index);
+    robotPathEdit_->setText(absolutePath);
+}
+
+void MainWindow::onRobotSelectionChanged(const int index)
+{
+    if (index < 0 || canOpen_)
+    {
+        return;
+    }
+
+    robotPathEdit_->setText(robotComboBox_->itemData(index).toString());
+    configReady_ = false;
+    localConfigReady_ = false;
+    safetyCheckBox_->setChecked(false);
+    robotSummaryLabel_->setText(QStringLiteral("机器人选择已变更，请点击加载/应用。"));
+    populateRowsFromConfig();
+    updateControls();
+}
+
+void MainWindow::closeModelSpecificWindows()
+{
+    const QList<QPointer<ParameterWindow>> windows = parameterWindows_.values();
+    for (const QPointer<ParameterWindow>& window : windows)
+    {
+        if (!window.isNull())
+        {
+            window->close();
+        }
+    }
+    parameterWindows_.clear();
+
+    if (!batchGainWindow_.isNull())
+    {
+        batchGainWindow_->close();
+        batchGainWindow_.clear();
     }
 }
 
 void MainWindow::loadConfig()
 {
-    const QString path = configPathEdit_->text().trimmed();
-    if (path.isEmpty())
+    if (canOpen_)
     {
-        QMessageBox::warning(this, QStringLiteral("配置错误"), QStringLiteral("请选择配置文件。"));
+        QMessageBox::warning(
+            this,
+            QStringLiteral("请先关闭 CAN"),
+            QStringLiteral("机器人型号、CAN 盒序列号和电机型号表只能在 CAN 关闭时切换。"));
+        return;
+    }
+
+    const QString toolPath = configPathEdit_->text().trimmed();
+    const QString robotPath = robotPathEdit_->text().trimmed();
+    if (toolPath.isEmpty() || robotPath.isEmpty())
+    {
+        QMessageBox::warning(this, QStringLiteral("配置错误"), QStringLiteral("请选择通信参数文件和机器人 YAML。"));
         return;
     }
 
     CanConfig check;
     QString error;
-    if (!CanConfig::loadFromFile(path, &check, &error))
+    if (!CanConfig::loadFromFiles(toolPath, robotPath, &check, &error))
     {
+        localConfigReady_ = false;
         onConfigLoaded(false, error);
         return;
     }
 
+    currentConfig_ = check;
+    localConfigReady_ = true;
     configReady_ = false;
-    updateControls();
+    safetyCheckBox_->setChecked(false);
+    closeModelSpecificWindows();
     populateRowsFromConfig();
+
+    QStringList rs03Ids;
+    QStringList rs04Ids;
+    for (int id = 1; id <= 18; ++id)
+    {
+        const MotorModel model = currentConfig_.motorModelForMotor(id);
+        if (model == MotorModel::RS03)
+        {
+            rs03Ids.push_back(QString::number(id));
+        }
+        else if (model == MotorModel::RS04)
+        {
+            rs04Ids.push_back(QString::number(id));
+        }
+    }
+
+    robotSummaryLabel_->setText(
+        QStringLiteral("机器人 %1。RS03 ID [%2]；RS04 ID [%3]。CAN盒序列号 [%4]。型号以 YAML 实际数组为准。")
+            .arg(currentConfig_.robotId,
+                 rs03Ids.join(QLatin1Char(',')),
+                 rs04Ids.join(QLatin1Char(',')),
+                 currentConfig_.deviceSerialNumbers.join(QStringLiteral(", "))));
+
+    updateControls();
     QMetaObject::invokeMethod(
         worker_,
         "loadConfig",
         Qt::QueuedConnection,
-        Q_ARG(QString, path));
+        Q_ARG(QString, toolPath),
+        Q_ARG(QString, robotPath));
 }
 
 void MainWindow::populateRowsFromConfig()
 {
-    CanConfig config;
-    QString error;
-    const bool loaded = CanConfig::loadFromFile(configPathEdit_->text().trimmed(), &config, &error);
+    const bool loaded = localConfigReady_;
 
     for (int row = 0; row < 18; ++row)
     {
@@ -293,14 +514,17 @@ void MainWindow::populateRowsFromConfig()
         motorTable_->setItem(row, ColumnSelect, check);
         motorTable_->setItem(row, ColumnId, MakeReadOnlyItem(QString::number(id)));
 
+        QString modelText = QStringLiteral("-");
         QString channel = QStringLiteral("-");
         if (loaded)
         {
-            const int logical = config.logicalChannelForMotor(id);
+            modelText = MotorModels::toString(currentConfig_.motorModelForMotor(id));
+            const int logical = currentConfig_.logicalChannelForMotor(id);
             channel = logical >= 0
-                ? QStringLiteral("%1 (%2)").arg(config.logicalChannelName(logical)).arg(logical)
+                ? QStringLiteral("%1 (%2)").arg(currentConfig_.logicalChannelName(logical)).arg(logical)
                 : QStringLiteral("未配置");
         }
+        motorTable_->setItem(row, ColumnModel, MakeReadOnlyItem(modelText));
         motorTable_->setItem(row, ColumnChannel, MakeReadOnlyItem(channel));
         motorTable_->setItem(row, ColumnOnline, MakeReadOnlyItem(QStringLiteral("未知")));
         motorTable_->setItem(row, ColumnActiveProtocol, MakeReadOnlyItem(QStringLiteral("未知")));
@@ -474,7 +698,18 @@ void MainWindow::openParameterWindow(const int motorId)
         return;
     }
 
-    auto* window = new ParameterWindow(motorId, this);
+    const MotorModel motorModel = currentConfig_.motorModelForMotor(motorId);
+    if (!MotorModels::isRobStride(motorModel))
+    {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("电机型号无效"),
+            QStringLiteral("当前机器人配置中电机 ID %1 不是 RS03/RS04，无法打开参数表。")
+                .arg(motorId));
+        return;
+    }
+
+    auto* window = new ParameterWindow(motorId, motorModel, this);
     parameterWindows_.insert(motorId, window);
 
     const int row = rowForMotorId(motorId);
@@ -532,6 +767,63 @@ void MainWindow::openParameterWindow(const int motorId)
         parameterWindows_.remove(motorId);
     });
 
+    window->show();
+}
+
+void MainWindow::openBatchGainWindow()
+{
+    if (!batchGainWindow_.isNull())
+    {
+        batchGainWindow_->show();
+        batchGainWindow_->raise();
+        batchGainWindow_->activateWindow();
+        return;
+    }
+
+    QList<int> onlineIds;
+    for (int row = 0; row < motorTable_->rowCount(); ++row)
+    {
+        const QTableWidgetItem* online = motorTable_->item(row, ColumnOnline);
+        const QTableWidgetItem* id = motorTable_->item(row, ColumnId);
+        if (online != nullptr && id != nullptr && online->text() == QStringLiteral("在线"))
+        {
+            onlineIds.push_back(id->text().toInt());
+        }
+    }
+    if (onlineIds.isEmpty())
+    {
+        QMessageBox::information(
+            this,
+            QStringLiteral("没有在线电机"),
+            QStringLiteral("请先打开 CAN 并扫描电机，再执行批量环路增益设置。"));
+        return;
+    }
+
+    auto* window = new BatchGainWindow(onlineIds, this);
+    batchGainWindow_ = window;
+    window->setExternalBusy(busy_);
+    connect(window, &BatchGainWindow::batchRequested, this,
+            [this](const QString& ids, const QString& curKp, const QString& locKp, const QString& spdKp, const QString& spdKi, const bool save)
+            {
+                QMetaObject::invokeMethod(
+                    worker_,
+                    "writeBatchLoopGains",
+                    Qt::QueuedConnection,
+                    Q_ARG(QString, ids),
+                    Q_ARG(QString, curKp),
+                    Q_ARG(QString, locKp),
+                    Q_ARG(QString, spdKp),
+                    Q_ARG(QString, spdKi),
+                    Q_ARG(bool, save));
+            });
+    connect(worker_, &CanWorker::batchGainMotorResult,
+            window, &BatchGainWindow::onMotorResult);
+    connect(worker_, &CanWorker::batchGainFinished,
+            window, &BatchGainWindow::onBatchFinished);
+    connect(window, &QObject::destroyed, this, [this]
+    {
+        batchGainWindow_.clear();
+    });
     window->show();
 }
 
@@ -595,9 +887,12 @@ void MainWindow::onMotorUpdated(
     if (logicalChannel >= 0)
     {
         QTableWidgetItem* channelItem = motorTable_->item(row, ColumnChannel);
-        if (channelItem != nullptr && !channelItem->text().contains(QLatin1Char('(')))
+        if (channelItem != nullptr)
         {
-            channelItem->setText(QStringLiteral("CAN%1 (%1)").arg(logicalChannel));
+            channelItem->setText(
+                QStringLiteral("%1 (%2)")
+                    .arg(currentConfig_.logicalChannelName(logicalChannel))
+                    .arg(logicalChannel));
         }
     }
 
@@ -642,26 +937,42 @@ void MainWindow::updateParameterWindows()
 
 void MainWindow::updateControls()
 {
-    browseButton_->setEnabled(!busy_);
-    loadConfigButton_->setEnabled(!busy_);
+    const bool configEditable = !busy_ && !canOpen_;
+    robotComboBox_->setEnabled(configEditable);
+    robotBrowseButton_->setEnabled(configEditable);
+    robotPathEdit_->setEnabled(configEditable);
+    configPathEdit_->setEnabled(configEditable);
+    browseButton_->setEnabled(configEditable);
+    loadConfigButton_->setEnabled(configEditable);
+
     enumerateButton_->setEnabled(!busy_);
     openCanButton_->setEnabled(!busy_ && configReady_ && !canOpen_);
     closeCanButton_->setEnabled(!busy_ && canOpen_);
-    scanButton_->setEnabled(!busy_ && canOpen_);
-    selectAllButton_->setEnabled(!busy_);
-    toMitButton_->setEnabled(!busy_ && canOpen_ && safetyCheckBox_->isChecked());
-    toPrivateButton_->setEnabled(!busy_ && canOpen_ && safetyCheckBox_->isChecked());
-    exportButton_->setEnabled(!busy_);
+    scanButton_->setEnabled(!busy_ && canOpen_ && configReady_);
+    selectAllButton_->setEnabled(!busy_ && localConfigReady_);
+    toMitButton_->setEnabled(!busy_ && canOpen_ && configReady_ && safetyCheckBox_->isChecked());
+    toPrivateButton_->setEnabled(!busy_ && canOpen_ && configReady_ && safetyCheckBox_->isChecked());
+    exportButton_->setEnabled(!busy_ && localConfigReady_);
+    batchGainButton_->setEnabled(!busy_ && canOpen_ && configReady_);
+
+    if (!batchGainWindow_.isNull())
+    {
+        batchGainWindow_->setExternalBusy(busy_);
+    }
 
     for (int row = 0; row < motorTable_->rowCount(); ++row)
     {
+        const int motorId = row + 1;
+        const bool supportedModel = localConfigReady_ &&
+            MotorModels::isRobStride(currentConfig_.motorModelForMotor(motorId));
         if (auto* zeroButton = qobject_cast<QPushButton*>(motorTable_->cellWidget(row, ColumnSetZero)))
         {
-            zeroButton->setEnabled(!busy_ && canOpen_ && safetyCheckBox_->isChecked());
+            zeroButton->setEnabled(
+                supportedModel && !busy_ && canOpen_ && configReady_ && safetyCheckBox_->isChecked());
         }
         if (auto* parameterButton = qobject_cast<QPushButton*>(motorTable_->cellWidget(row, ColumnParameters)))
         {
-            parameterButton->setEnabled(!busy_ && canOpen_);
+            parameterButton->setEnabled(supportedModel && !busy_ && canOpen_ && configReady_);
         }
     }
     updateParameterWindows();
@@ -676,7 +987,11 @@ QString MainWindow::csvEscape(const QString& text)
 
 void MainWindow::exportCsv()
 {
-    const QString defaultName = QStringLiteral("rs03_protocol_scan_%1.csv")
+    const QString robotName = currentConfig_.robotId.isEmpty()
+        ? QStringLiteral("robot")
+        : currentConfig_.robotId;
+    const QString defaultName = QStringLiteral("%1_rs03_rs04_protocol_scan_%2.csv")
+                                    .arg(robotName)
                                     .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss")));
     const QString path = QFileDialog::getSaveFileName(
         this,
@@ -697,13 +1012,15 @@ void MainWindow::exportCsv()
 
     QTextStream stream(&file);
     stream.setCodec("UTF-8");
-    stream << "motor_id,logical_channel,online,active_protocol,session_target_protocol,detection,pending,result,mcu_uid\n";
+    stream << "robot_id,motor_id,motor_model,logical_channel,online,active_protocol,session_target_protocol,detection,pending,result,mcu_uid\n";
 
     for (int row = 0; row < motorTable_->rowCount(); ++row)
     {
         QStringList values;
+        values.push_back(csvEscape(currentConfig_.robotId));
         for (const int column : {
                  ColumnId,
+                 ColumnModel,
                  ColumnChannel,
                  ColumnOnline,
                  ColumnActiveProtocol,

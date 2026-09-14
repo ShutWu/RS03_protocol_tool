@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(rs03_protocol_tool VERSION 1.7.0 LANGUAGES CXX)
+project(rs03_protocol_tool VERSION 2.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,6 +28,10 @@ add_executable(rs03_protocol_tool
   src/MainWindow.cpp
   src/CanConfig.h
   src/CanConfig.cpp
+  src/RobotConfig.h
+  src/RobotConfig.cpp
+  src/MotorModel.h
+  src/MotorModel.cpp
   src/CanAdapter.h
   src/CanAdapter.cpp
   src/RS03Protocol.h
@@ -36,6 +40,8 @@ add_executable(rs03_protocol_tool
   src/RS03Parameter.cpp
   src/ParameterWindow.h
   src/ParameterWindow.cpp
+  src/BatchGainWindow.h
+  src/BatchGainWindow.cpp
   src/CanWorker.h
   src/CanWorker.cpp
 )
@@ -71,8 +77,14 @@ add_custom_command(TARGET rs03_protocol_tool POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
           "${CMAKE_CURRENT_SOURCE_DIR}/config/can_config.json"
           "$<TARGET_FILE_DIR:rs03_protocol_tool>/config/can_config.json"
+  COMMAND ${CMAKE_COMMAND} -E make_directory
+          "$<TARGET_FILE_DIR:rs03_protocol_tool>/config/robots"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+          "${CMAKE_CURRENT_SOURCE_DIR}/config/robots"
+          "$<TARGET_FILE_DIR:rs03_protocol_tool>/config/robots"
 )
 
 install(TARGETS rs03_protocol_tool RUNTIME DESTINATION bin)
 install(FILES "${CONTROLCAN_LIBRARY}" DESTINATION bin)
 install(FILES config/can_config.json DESTINATION bin/config)
+install(DIRECTORY config/robots/ DESTINATION bin/config/robots)
